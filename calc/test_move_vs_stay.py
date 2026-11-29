@@ -115,6 +115,24 @@ def test_numpy_horizons_used_by_published_plot_are_preserved():
     _refuses(lambda: decide(Job(), np.float64('nan')), 'job_length_h')
 
 
+def test_scarcity_destination_price_refusal_and_recovery():
+    for invalid in (float('nan'), float('inf'), True, '60'):
+        job = Job(price_there_mwh=invalid)
+        _refuses(lambda: scarcity_avoided_dollars(job, 5000, 12), 'price_there_mwh')
+        job.price_there_mwh = 30
+        assert math.isfinite(scarcity_avoided_dollars(job, 5000, 12)['net_benefit_of_moving'])
+
+
+def test_derived_result_guards_cover_public_boundaries():
+    _refuses(lambda: decide(Job(dollars_per_gpu_h=float('nan')), 24), 'decide result')
+    _refuses(lambda: breakeven_spread_mwh(Job(dollars_per_gpu_h=float('nan')), 24), 'breakeven_spread_mwh result')
+    _refuses(lambda: scarcity_avoided_dollars(Job(price_there_mwh=1e308), 5000, 12), 'scarcity_avoided_dollars result')
+    for calculation in (decide, breakeven_spread_mwh):
+        _refuses(lambda: calculation(Job(wan_gbps=-1), 24), 'migration_downtime_h')
+    _refuses(lambda: breakeven_spread_mwh(Job(kw_per_gpu=1e304), 1e5), 'breakeven denominator')
+    _refuses(lambda: scarcity_avoided_dollars(Job(), 1e308, 24), 'stay_cost')
+
+
 if __name__ == "__main__":
     for fn in sorted(k for k in dir() if k.startswith("test_")):
         globals()[fn]()

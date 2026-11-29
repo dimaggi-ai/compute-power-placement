@@ -330,6 +330,27 @@ def test_numpy_spike_horizons_used_by_published_plot_are_preserved():
     _refuses(lambda: Hall('h', 20000, spike_hours_per_week=np.bool_(True)).expected_price_mwh(), 'spike_hours_per_week')
 
 
+def test_unavailable_hall_price_still_refused_and_corrected():
+    home = Hall('home-test', 20000)
+    away = Hall('away-test', 0, price_mwh=float('nan'))
+    _refuses(lambda: ledger(JOB, home, away, CIRCUIT, pipeline_cut(JOB)), 'away.price_mwh')
+    repaired = dataclasses.replace(away, price_mwh=30)
+    result = ledger(JOB, home, repaired, CIRCUIT, pipeline_cut(JOB))
+    assert result['decision'] == 'stay'
+    assert math.isfinite(_opt(result, 'stay')['dollars'])
+    bad_home = dataclasses.replace(home, price_mwh=float('nan'))
+    _refuses(lambda: ledger(JOB, bad_home, repaired, CIRCUIT, pipeline_cut(JOB)), 'home.price_mwh')
+    for role in ('home', 'away'):
+        bad = dataclasses.replace(home if role == 'home' else repaired, spike_price_mwh=float('nan'))
+        args = (bad, repaired) if role == 'home' else (home, bad)
+        _refuses(lambda: ledger(JOB, *args, CIRCUIT, pipeline_cut(JOB)), role + '.spike_price_mwh')
+
+
+def test_nonprice_nan_cannot_become_a_ledger_verdict():
+    bad_job = dataclasses.replace(JOB, kw_per_gpu=float('nan'))
+    _refuses(lambda: ledger(bad_job, Hall('home', 20000), Hall('away', 20000), CIRCUIT, pipeline_cut(bad_job)), 'finite')
+
+
 if __name__ == "__main__":
     for fn in sorted(k for k in dir() if k.startswith("test_")):
         globals()[fn]()

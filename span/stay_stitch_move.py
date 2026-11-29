@@ -226,8 +226,11 @@ def ledger(job: SpanJob, home: Hall, away: Hall,
     _finite("hours_at_full", job.hours_at_full, nonnegative=True)
     if job.deadline_h is not None:
         _finite("deadline_h", job.deadline_h, nonnegative=True)
-    home.expected_price_mwh()
-    away.expected_price_mwh()
+    for role, hall in (("home", home), ("away", away)):
+        try:
+            hall.expected_price_mwh()
+        except ValueError as exc:
+            raise ValueError(f"{role}.{exc}") from exc
     R = job.useful_gpu_hours
     deficit = max(0, job.gpus_needed - home.free_gpus)
 
