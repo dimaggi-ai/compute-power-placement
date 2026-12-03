@@ -134,17 +134,15 @@ def points() -> tuple[Point, ...]:
              "is 12 and was this repo's gloss until it was corrected.",
     ))
     pts.append(Point(
-        "energy-share-of-gpu-cost", "calibrated", "[4]", "calc",
+        "energy-share-of-gpu-cost", "sanity", "-", "calc",
         expected=0.035, tolerance=0.005,
         actual=decide(job, 168.0)["energy_share_of_gpu_cost"],
-        note="A burdened 1.4 kW GPU at $60/MWh against a $2.50 GPU-hour = "
-             "3.4%. The INPUTS are published figures; the 3-4% band is this "
-             "repo's own derivation from them, not a figure anyone "
-             "published, and independent TCO analyses put energy at 7-11% "
-             "because they use $83-120/MWh. The sensitivity to the power "
-             "price is the real content — at $120/MWh this doubles — and "
-             "the conclusion (energy is a minority of the GPU-hour) "
-             "survives the whole range.",
+        note="Scenario arithmetic: 1.4 kW/GPU at $60/MWh gives $0.084/GPU-h; "
+             "dividing by the repository-authored $2.50/GPU-h valuation "
+             "gives 3.36%. This is a deterministic input/model check, not "
+             "calibration against a published price or a current TCO estimate. "
+             "The expected value and tolerance retain the existing arithmetic "
+             "check; no price uncertainty interval is asserted.",
     ))
     pts.append(Point(
         "curtailed-vs-dc-load-ratio", "calibrated", "[2]", "-",

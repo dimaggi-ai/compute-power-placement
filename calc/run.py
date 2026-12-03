@@ -48,11 +48,12 @@ def fig_energy_share(figdir: Path):
     gpu_cost = j.gpus * j.dollars_per_gpu_h                 # $/h for the fleet
     energy_60 = j.power_mw * 60                             # $/h energy at $60/MWh
     energy_5000 = j.power_mw * 5000                         # $/h at scarcity
-    axL.bar(["GPU-hour cost\n($2.5/GPU-h)", "energy @ $60/MWh", "energy @ $5000/MWh\n(scarcity)"],
+    axL.bar(["GPU-hour valuation\n(authored $2.50/GPU-h)", "energy\n@ $60/MWh", "scarcity energy\n@ $5000/MWh"],
             [gpu_cost, energy_60, energy_5000],
             color=["#4f81bd", "#4e9a06", "#c0504d"])
     axL.set_ylabel("$ per hour, whole fleet")
-    axL.set_title("Energy is ~3% of cost normally,\nbut a scarcity spike is ~2x the fleet's GPU cost")
+    axL.set_title("Scenario electricity / GPU-hour valuation:\n"
+                  r"3.36% at \$60/MWh; 2.8× at \$5000/MWh")
     for i, v in enumerate([gpu_cost, energy_60, energy_5000]):
         axL.text(i, v, f" ${v/1000:,.0f}k", ha="center", va="bottom", fontsize=8)
     # right: scarcity avoidance vs migration cost
@@ -61,7 +62,7 @@ def fig_energy_share(figdir: Path):
             [j.migration_cost_dollars, s["stay_through_spike_dollars"], s["move_and_ride_it_out_dollars"]],
             color=["#888888", "#c0504d", "#4e9a06"])
     axR.set_ylabel("$")
-    axR.set_title("Scarcity avoidance is where moving pays\n"
+    axR.set_title("Authored scarcity scenario\n"
                   f"(net benefit of moving ≈ ${s['net_benefit_of_moving']/1e6:.1f}M)")
     for i, v in enumerate([j.migration_cost_dollars, s["stay_through_spike_dollars"], s["move_and_ride_it_out_dollars"]]):
         axR.text(i, v, f" ${v/1000:,.0f}k", ha="center", va="bottom", fontsize=8)

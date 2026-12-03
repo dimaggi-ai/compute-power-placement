@@ -138,6 +138,21 @@
         0,
         1638400
       ]
+    },
+    {
+      "name": "accelerator-hour scenario valuation",
+      "unit": "USD/GPU-h",
+      "evidence_class": "scenario",
+      "sources": [
+        "calc/move_vs_stay.py"
+      ],
+      "statement": "The authored Job.dollars_per_gpu_h default is 2.50 USD/GPU-h; this is an illustrative scenario valuation, not a current market quote or a complete TCO estimate.",
+      "transformation": "At 1.4 kW/GPU and 60 USD/MWh, 0.084 USD/GPU-h divided by 2.50 USD/GPU-h gives 0.0336 (3.36%). Migration downtime opportunity cost uses this valuation; electricity savings at fixed power, electricity prices and remaining runtime do not.",
+      "uncertainty": "Authored scenario input, not an empirical price observation or uncertainty interval. No market as-of date or empirical bounds are asserted.",
+      "affected_outputs": [
+        "README.md energy-share and migration-cost examples",
+        "calc/move_vs_stay.py: energy_share and Job.migration_cost_dollars"
+      ]
     }
   ],
   "results": [
@@ -233,11 +248,11 @@
     },
     {
       "path": "REFERENCES.md",
-      "sha256": "e97aab73b0313820f1d94a3a76a7a3f5e261c794aaffae3686515dd17e7a3176"
+      "sha256": "9812ab2378165cceb818216675e75129355db9ca1633a98d82a04f00b3c9fba6"
     },
     {
       "path": "README.md",
-      "sha256": "55bfe1dbc22a4a7ef9aefb98c04542366c4bcf943958ad2efba3331a9c74196f"
+      "sha256": "decf78012bbfeeb850f9c08ec732c142e6c56a4a07eb9e04b2af672dbe2c8583"
     }
   ]
 }
