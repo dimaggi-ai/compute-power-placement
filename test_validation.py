@@ -44,6 +44,12 @@ def test_only_calibrated_points_cite_sources():
             assert p.ref == "-", f"{p.name} ({p.kind}) must not cite a source"
 
 
+def test_authored_valuation_is_sanity_not_external_calibration():
+    point = next(p for p in _POINTS if p.name == "energy-share-of-gpu-cost")
+    assert (point.kind, point.ref) == ("sanity", "-")
+    assert (point.expected, point.tolerance) == (0.035, 0.005)
+
+
 def test_model_column_is_declared():
     for p in _POINTS:
         assert p.model in ("calc", "fleet", "-"), (p.name, p.model)
