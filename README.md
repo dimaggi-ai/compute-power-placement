@@ -2,7 +2,7 @@
 
 **Idle GPUs sit in one place; cheap or curtailed power sits in another — so should you move the job to the power?** The grid heat map makes it tempting: US ISOs publish 5-minute nodal price maps that span from *negative* prices to $28,000/MWh within months [1], while ~20 TWh of renewables were curtailed in 2024 and 226 GW of data-center load waits years in the interconnection queue [2, 3]. This repository answers the move-vs-stay question in the operator's units — and the answer reframes the problem.
 
-**TL;DR:** on a *running* fleet, electricity is only **~3–4% of the GPU-hour cost** [4], so chasing the $/MWh spread barely moves the total — and a migration idles the whole fleet and needs an idle fleet already waiting at the destination. Moving on price alone pays only for **long jobs against a sustained spread**. But relocation pays **decisively at the scarcity boundary**: dodging one 12-hour $5,000/MWh spike is worth **~$1.3M** against a ~$27k migration. The lever is **"schedule against scarcity," not "arbitrage the spread"** — the continuation of the [scheduling repo's](https://github.com/dimaggi-ai/scheduler-vs-more-gpus) power-as-a-schedulable-resource pattern, from modulating draw in place to moving work across the map.
+**TL;DR:** in the declared *running-fleet scenario*, electricity is **3.36% (~3.4%) of the assumed GPU-hour valuation**: $2.50/GPU-h, 1.4 kW/GPU and $60/MWh [4]. This is scenario arithmetic, not a current market quote or a universal cost share, so the modeled average $/MWh spread has a small effect on the total — and a migration idles the whole fleet and needs an idle fleet already waiting at the destination. Moving on price alone pays only for **long jobs against a sustained spread**. But relocation pays **decisively at the scarcity boundary**: in the declared scenario, dodging one 12-hour $5,000/MWh spike yields **~$1.3M in modeled electricity savings** against a modeled ~$27k migration cost. The lever is **"schedule against scarcity," not "arbitrage the spread"** — the continuation of the [scheduling repo's](https://github.com/dimaggi-ai/scheduler-vs-more-gpus) power-as-a-schedulable-resource pattern, from modulating draw in place to moving work across the map.
 
 *Fourth quantitative pillar of the DIMAGGI series on turning GPU capital into usable compute. Full analysis in [docs/study.md](docs/study.md); all claims trace to [REFERENCES.md](REFERENCES.md).*
 
@@ -12,7 +12,7 @@
 
 ![Energy share and scarcity](figures/energy_share_and_scarcity.png)
 
-Energy is a minority of the GPU-hour cost (~3.4% at $60/MWh and 1.4 kW; 7–11% in published TCO analyses that assume $83–120/MWh [4]), so the average price spread cannot move the decision — but a scarcity spike is ~2× the fleet's entire GPU cost, and *that* is what moving should avoid.
+At the authored $2.50/GPU-h valuation, $60/MWh and 1.4 kW/GPU give $0.084 of electricity per GPU-hour: $0.084 / $2.50 = 3.36% (~3.4%). This scenario valuation is not a current price quote or a complete TCO estimate; the separate published TCO analyses in [4] report 7–11% under $83–120/MWh assumptions. Changing the accelerator-hour valuation changes this energy share and the migration downtime opportunity cost. It does not change the separately calculated electricity savings for fixed power, electricity prices and remaining runtime. The scarcity-spike comparison above is conditional on these declared inputs.
 
 ## The break-even frontier
 
