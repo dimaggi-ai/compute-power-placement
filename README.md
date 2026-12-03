@@ -41,10 +41,11 @@ split into three kinds, with a column recording which model each point
 actually exercises — a check that touches no model is not evidence about
 a model, and the summary counts them separately.
 
-**Calibrated** (4) — compared against a figure a cited source publishes:
-the 6,480 GB (16 bytes/param) 405B state [5], the 3.4% energy share of a
-GPU-hour [4], and two pure source-arithmetic checks (20 TWh curtailed /
-176 TWh DC load = 11% [2]; 400 TB at 5 Pbit/s = 0.64 s [8]).
+**Calibrated** (3) — compared against a figure a cited source publishes:
+the 6,480 GB (16 bytes/param) 405B state [5], and two pure source-arithmetic
+checks (20 TWh curtailed / 176 TWh DC load = 11% [2]; 400 TB at 5 Pbit/s =
+0.64 s [8]). The authored 3.36% energy-share scenario is a sanity check,
+not external calibration.
 
 **Emergent** (4) — behaviours nothing was tuned to produce, asserted over
 24 **8,760-hour synthetic price years**. The two central ones measure the
@@ -56,7 +57,7 @@ The other two pin the headline saving at both spike ceilings (4.8% at
 $5,000/MWh, 2.7% at $2,000). All four carry ref `-`: they run on
 synthetic prices, and no source publishes them.
 
-**Sanity** (8) — deterministic properties, claiming no evidence: that the
+**Sanity** (9) — deterministic properties, claiming no evidence: that the
 $5,000 ceiling is a model *input* rather than a quoted cap, that the
 top-1% concentration is blind to the policy, that curtailment is 0.12% of
 fleet energy against Duke's 0.25% [6], that the saving is *exactly* zero
