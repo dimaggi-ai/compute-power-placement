@@ -32,15 +32,16 @@ The models above price one scarcity type — power. The [`span`](span/) model ad
 
 **SIMULATED · span ledger inputs (2026-12-13).** Planners can call
 [`ledger`](span/stay_stitch_move.py) with two disjoint hall inventories.
-Use canonical, case-sensitive hall IDs. Blank or equal IDs after trimming,
-non-integer GPU counts, negative payloads or latency, and nonpositive
-bandwidth, step time or work horizon raise `ValueError`. GPU power, GPU
+Use a canonical ASCII hall ID matching `[A-Za-z0-9][A-Za-z0-9_.:-]*`.
+IDs must be distinct ignoring case. For example, `Hall-1` and `hall-1`
+cannot supply two inventories. Invalid or repeated IDs, non-integer GPU
+counts, negative payloads or latency, and nonpositive bandwidth, step
+time or work horizon raise `ValueError`. GPU power, GPU
 rental, egress and circuit hold rates must be finite and nonnegative.
 Electricity prices can be negative. Stitching fills the home deficit or,
 when the job fits at home, uses half the fleet away (rounded down). Each
 side must supply at least one GPU, so a single GPU can stay or move.
-Valid inputs can
-still yield `escalate` when the work cannot finish in time. The model
+Valid inputs can still yield `escalate` when the work cannot finish in time. The model
 cannot detect different IDs for the same physical inventory. It prices a
 declared cut and assumes each hall has a suitable internal fabric. Verify
 scale-up, scale-out and checkpoint capacity separately before admission.

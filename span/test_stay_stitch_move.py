@@ -362,6 +362,24 @@ def test_distinct_inventories_required_before_pricing():
     assert valid["decision"] == "stitch" and valid["stitch_tax"] == 0.0165
 
 
+def test_aliased_inventories_cannot_supply_a_stitch():
+    job = SpanJob(deadline_h=180)
+    cut = pipeline_cut(job)
+
+    def decide(a, b):
+        return ledger(job, Hall(a, 8192), Hall(b, 8192), CIRCUIT, cut)
+
+    for a, b in (("A", "a"), ("Hall-1", "HALL-1"), ("hall-1", "hall-1\u200b"),
+                 ("A", "\uff21"), ("rack-1", "r\u0430ck-1")):
+        _refuses(lambda: decide(a, b), "hall_id")
+        _refuses(lambda: decide(b, a), "hall_id")
+    for bad in (" B", "B ", "B\n", "B C", "\x00", "B\u200b", "B\u00a0", True):
+        _refuses(lambda: decide("A", bad), "away.hall_id")
+        _refuses(lambda: decide(bad, "A"), "home.hall_id")
+    recovered = decide("Hall-1.a_2", "hall-2.a_2")
+    assert recovered["decision"] == "stitch" and recovered["stitch_tax"] == 0.0165
+
+
 def test_bad_counts_and_transfer_rates_refused():
     home, away = Hall("A", 8192), Hall("B", 8192)
     cut = pipeline_cut(JOB)

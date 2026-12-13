@@ -41,6 +41,10 @@ import dataclasses
 import math
 import functools
 import numbers
+import re
+
+
+_HALL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
 
 
 def _finite(name, value, *, nonnegative=False):
@@ -252,14 +256,14 @@ def ledger(job: SpanJob, home: Hall, away: Hall,
     if job.deadline_h is not None:
         _finite("deadline_h", job.deadline_h, nonnegative=True)
     for role, hall in (("home", home), ("away", away)):
-        if not isinstance(hall.hall_id, str) or not hall.hall_id.strip():
-            raise ValueError(f"{role}.hall_id must be a nonempty string")
+        if not isinstance(hall.hall_id, str) or not _HALL_ID.fullmatch(hall.hall_id):
+            raise ValueError(f"{role}.hall_id must match {_HALL_ID.pattern}")
         _count(f"{role}.free_gpus", hall.free_gpus)
         try:
             hall.expected_price_mwh()
         except ValueError as exc:
             raise ValueError(f"{role}.{exc}") from exc
-    if home.hall_id.strip() == away.hall_id.strip():
+    if home.hall_id.casefold() == away.hall_id.casefold():
         raise ValueError("home and away hall_id must identify distinct inventories")
     R = _finite("useful_gpu_hours", job.useful_gpu_hours)
     deficit = max(0, job.gpus_needed - home.free_gpus)
