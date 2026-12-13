@@ -351,6 +351,44 @@ def test_nonprice_nan_cannot_become_a_ledger_verdict():
     _refuses(lambda: ledger(bad_job, Hall('home', 20000), Hall('away', 20000), CIRCUIT, pipeline_cut(bad_job)), 'finite')
 
 
+def test_distinct_inventories_required_before_pricing():
+    job = SpanJob(deadline_h=180)
+    home = Hall("A", 8192)
+    for away in (home, Hall("A", 9000), Hall(" A ", 8192), Hall("", 8192), Hall(None, 8192)):
+        _refuses(lambda: ledger(job, home, away, CIRCUIT, pipeline_cut(job)), "hall_id")
+    short = ledger(job, home, Hall("B", 8191), CIRCUIT, pipeline_cut(job))
+    assert short["decision"] == "escalate"
+    valid = ledger(job, home, Hall("B", 8192), CIRCUIT, pipeline_cut(job))
+    assert valid["decision"] == "stitch" and valid["stitch_tax"] == 0.0165
+
+
+def test_bad_counts_and_transfer_rates_refused():
+    home, away = Hall("A", 8192), Hall("B", 8192)
+    cut = pipeline_cut(JOB)
+    for value in (-1, True, 0.5, float("inf")):
+        _refuses(lambda: ledger(JOB, home, Hall("B", value), CIRCUIT, cut), "free_gpus")
+        bad = dataclasses.replace(JOB, gpus_needed=value)
+        _refuses(lambda: ledger(bad, home, away, CIRCUIT, cut), "gpus_needed")
+    for field in ("wan_gbps", "step_time_s", "hours_at_full", "gpus_needed"):
+        bad = dataclasses.replace(JOB, **{field: 0})
+        _refuses(lambda: ledger(bad, home, away, CIRCUIT, cut), field)
+
+
+def test_cut_cannot_create_negative_or_infinite_overhead():
+    home, away = Hall("A", 8192), Hall("B", 8192)
+    cut = pipeline_cut(JOB)
+    for value in (-400, 0, True, "400", math.inf, math.nan, 10**400):
+        bad = Circuit(gbps=value)
+        _refuses(lambda: stitch_tax(JOB, bad, cut), "gbps")
+        _refuses(lambda: ledger(JOB, home, away, bad, cut), "gbps")
+    _refuses(lambda: stitch_tax(JOB, Circuit(rtt_ms=-1), cut), "rtt_ms")
+    _refuses(lambda: stitch_tax(JOB, CIRCUIT, pipeline_cut(JOB, -1)), "gb_over_cut_per_step")
+    _refuses(lambda: stitch_tax(JOB, CIRCUIT, dataclasses.replace(cut, crossings_per_step=-1)),
+             "crossings_per_step")
+    _refuses(lambda: stitch_tax(JOB, CIRCUIT, pipeline_cut(JOB, 1e308)), "finite")
+    assert stitch_tax(JOB, Circuit(rtt_ms=0), pipeline_cut(JOB, 0)) == 0
+
+
 if __name__ == "__main__":
     for fn in sorted(k for k in dir() if k.startswith("test_")):
         globals()[fn]()
