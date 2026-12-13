@@ -389,6 +389,36 @@ def test_cut_cannot_create_negative_or_infinite_overhead():
     assert stitch_tax(JOB, Circuit(rtt_ms=0), pipeline_cut(JOB, 0)) == 0
 
 
+def test_stitch_requires_gpus_in_both_halls():
+    for home in range(3):
+        for away in range(3):
+            job = SpanJob(gpus_needed=1)
+            row = ledger(job, Hall("A", home), Hall("B", away), CIRCUIT, pipeline_cut(job))
+            assert _opt(row, "stay")["feasible"] == (home > 0)
+            assert _opt(row, "move")["feasible"] == (away > 0)
+            assert not _opt(row, "stitch")["feasible"], row
+            assert _opt(row, "stitch")["dollars"] is None
+    for needed, home, away in [(2, 1, 1), (3, 3, 1), (3, 1, 2)]:
+        job = SpanJob(gpus_needed=needed)
+        row = ledger(job, Hall("A", home), Hall("B", away), CIRCUIT, pipeline_cut(job))
+        assert _opt(row, "stitch")["feasible"], row
+        assert f"{needed-away} GPUs home + {away} away" in _opt(row, "stitch")["note"]
+
+
+def test_power_and_cost_inputs_checked_even_when_option_unavailable():
+    home, away = Hall("A", 20000, price_mwh=-20), Hall("B", 0)
+    cut = pipeline_cut(JOB)
+    for bad in (-1, True, "1", math.nan, math.inf, 10**400):
+        for field in ("kw_per_gpu", "dollars_per_gpu_h", "egress_per_gb"):
+            job = dataclasses.replace(JOB, **{field: bad})
+            _refuses(lambda: ledger(job, home, away, CIRCUIT, cut), field)
+        circuit = Circuit(hold_dollars_per_h=bad)
+        _refuses(lambda: ledger(JOB, home, away, circuit, cut), "hold_dollars_per_h")
+    job = SpanJob(kw_per_gpu=0, dollars_per_gpu_h=0, egress_per_gb=0)
+    valid = ledger(job, home, away, Circuit(hold_dollars_per_h=0), cut)
+    assert valid["decision"] == "stay" and _opt(valid, "stay")["dollars"] == 0
+
+
 if __name__ == "__main__":
     for fn in sorted(k for k in dir() if k.startswith("test_")):
         globals()[fn]()
