@@ -41,6 +41,10 @@ import dataclasses
 import math
 import functools
 import numbers
+import re
+
+
+_HALL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
 
 
 def _finite(name, value, *, nonnegative=False):
@@ -52,6 +56,16 @@ def _finite(name, value, *, nonnegative=False):
     if not valid or (nonnegative and value < 0):
         raise ValueError(f"{name} must be a finite {'nonnegative ' if nonnegative else ''}number")
     return value
+
+
+def _positive(name, value):
+    if _finite(name, value) <= 0:
+        raise ValueError(f"{name} must be positive")
+
+
+def _count(name, value, *, minimum=0):
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
 
 
 def _finite_calculation(fn):
@@ -170,13 +184,20 @@ def allreduce_cut(job: SpanJob) -> Cut:
     return Cut("data-parallel all-reduce", gb, 2)
 
 
+@_finite_calculation
 def stitch_tax(job: SpanJob, circuit: Circuit, cut: Cut) -> float:
     """Fraction of wall-clock lost to the cut: serialized RTT crossings plus
     the payload's serialization time on the circuit, per step, against the
     step time. 0 = free; 1 = the job never advances."""
+    _positive("gbps", circuit.gbps)
+    _positive("step_time_s", job.step_time_s)
+    _finite("rtt_ms", circuit.rtt_ms, nonnegative=True)
+    _finite("gb_over_cut_per_step", cut.gb_over_cut_per_step, nonnegative=True)
+    _count("crossings_per_step", cut.crossings_per_step)
     extra_s = (cut.crossings_per_step * circuit.rtt_ms / 1000.0
                + cut.gb_over_cut_per_step * 8 / circuit.gbps)
-    return extra_s / (job.step_time_s + extra_s)
+    elapsed = _finite("step duration", job.step_time_s + extra_s)
+    return extra_s / elapsed
 
 
 @_finite_calculation
@@ -223,15 +244,28 @@ def ledger(job: SpanJob, home: Hall, away: Hall,
     Priced compute, energy and circuit durations remain compute-only, with
     existing transition dollar charges separate: no transition is charged twice.
     These are synthetic model decisions, not execution authority."""
-    _finite("hours_at_full", job.hours_at_full, nonnegative=True)
+    _count("gpus_needed", job.gpus_needed, minimum=1)
+    _positive("hours_at_full", job.hours_at_full)
+    _positive("wan_gbps", job.wan_gbps)
+    _finite("reload_h", job.reload_h, nonnegative=True)
+    _finite("params_b", job.params_b, nonnegative=True)
+    _finite("kw_per_gpu", job.kw_per_gpu, nonnegative=True)
+    _finite("dollars_per_gpu_h", job.dollars_per_gpu_h, nonnegative=True)
+    _finite("egress_per_gb", job.egress_per_gb, nonnegative=True)
+    _finite("hold_dollars_per_h", circuit.hold_dollars_per_h, nonnegative=True)
     if job.deadline_h is not None:
         _finite("deadline_h", job.deadline_h, nonnegative=True)
     for role, hall in (("home", home), ("away", away)):
+        if not isinstance(hall.hall_id, str) or not _HALL_ID.fullmatch(hall.hall_id):
+            raise ValueError(f"{role}.hall_id must match {_HALL_ID.pattern}")
+        _count(f"{role}.free_gpus", hall.free_gpus)
         try:
             hall.expected_price_mwh()
         except ValueError as exc:
             raise ValueError(f"{role}.{exc}") from exc
-    R = job.useful_gpu_hours
+    if home.hall_id.casefold() == away.hall_id.casefold():
+        raise ValueError("home and away hall_id must identify distinct inventories")
+    R = _finite("useful_gpu_hours", job.useful_gpu_hours)
     deficit = max(0, job.gpus_needed - home.free_gpus)
 
     # ---- STAY: shrink to the home hall and run longer (perfect scaling).
@@ -256,15 +290,13 @@ def ledger(job: SpanJob, home: Hall, away: Hall,
 
     # ---- STITCH: full size across both halls, tax on every step.
     tax = stitch_tax(job, circuit, cut)
-    g_away_needed = deficit
-    can_stitch = home.free_gpus > 0 and away.free_gpus >= g_away_needed and deficit > 0
-    if deficit == 0:
-        # no capacity scarcity: a stitch could only be chasing power prices —
-        # priced anyway, so the echo of ../calc is a number, not an assertion
-        can_stitch = away.free_gpus >= job.gpus_needed // 2
-        g_away_needed = job.gpus_needed // 2 if can_stitch else 0
+    # With enough capacity at home, the power-price comparison uses half
+    # the fleet away (rounded down). A singleton cannot span two halls.
+    g_away_needed = deficit if deficit else job.gpus_needed // 2
+    g_home_used = job.gpus_needed - g_away_needed
+    can_stitch = (0 < g_home_used <= home.free_gpus
+                  and 0 < g_away_needed <= away.free_gpus)
     if can_stitch and tax < 1.0:
-        g_home_used = job.gpus_needed - g_away_needed
         compute_h = R / (job.gpus_needed * (1 - tax))
         elapsed_h = compute_h + job.migration_downtime_h
         mw_home = g_home_used * job.kw_per_gpu / 1000.0
@@ -281,8 +313,8 @@ def ledger(job: SpanJob, home: Hall, away: Hall,
             "stays exposed to home spikes", job, check_deadline=True)
     else:
         stitch = _option("stitch", False, 0, 0,
-                         "away hall cannot supply the deficit" if deficit
-                         else "no capacity to reach", job)
+                         "the cut leaves no useful step time" if can_stitch else
+                         "the split requires available GPUs in both halls", job)
 
     # ---- MOVE: the whole job to the away hall (destination must exist).
     if away.free_gpus >= job.gpus_needed:

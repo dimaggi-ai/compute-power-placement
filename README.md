@@ -30,6 +30,24 @@ What is portable is not the percentage but the **ranking**: spending the same cu
 
 The models above price one scarcity type — power. The [`span`](span/) model adds the second — **capacity** — and the option that only exists with two halls: **stitch** an inter-hall circuit and run across both. One ledger, one currency (dollars per *useful* GPU-hour): the stitch tax is the **named cut**, not the circuit price — a pipeline-stage cut costs ~2% over the buy-in-hall reference, a data-parallel All-Reduce cut costs **~7.5×** (the gradient exchange is ~1.6 TB a step for 405B; the tax is payload, not latency, so no shorter fibre rescues it). Stitching to chase cheaper power is dominated by both staying and moving — the spread-arbitrage echo one level up — and when the away hall can host the whole job, **move swallows the stitch on every cell of the decision grid**: the stitch is not a discount move, it is the only way to run a job no single hall can host. Two halls together one GPU short of the job is an **escalate**, not a rounding-down.
 
+**SIMULATED · span ledger inputs (2026-12-13).** Planners can call
+[`ledger`](span/stay_stitch_move.py) with two disjoint hall inventories.
+Use a canonical ASCII hall ID matching `[A-Za-z0-9][A-Za-z0-9_.:-]*`.
+IDs must be distinct ignoring case. For example, `Hall-1` and `hall-1`
+cannot supply two inventories. Invalid or repeated IDs, non-integer GPU
+counts, negative payloads or latency, and nonpositive bandwidth, step
+time or work horizon raise `ValueError`. GPU power, GPU
+rental, egress and circuit hold rates must be finite and nonnegative.
+Electricity prices can be negative. Stitching fills the home deficit or,
+when the job fits at home, uses half the fleet away (rounded down). Each
+side must supply at least one GPU, so a single GPU can stay or move.
+Valid inputs can still yield `escalate` when the work cannot finish in time. The model
+cannot detect different IDs for the same physical inventory. It prices a
+declared cut and assumes each hall has a suitable internal fabric. Verify
+scale-up, scale-out and checkpoint capacity separately before admission.
+Run `python3 span/test_stay_stitch_move.py` to check the refusal and recovery
+cases after installing the dependencies below.
+
 ## The hard boundary: what can actually move
 
 Inference geo-routes freely (890+ GW of wind within 50 ms RTT of Azure [7]); **synchronous frontier training does not** (43 ms coast-to-coast RTT kills it [8]) — the escape route is async low-communication training (DiLoCo-class), proven at 10B but not frontier scale [9]. So the highest-value workload is the least movable, which is exactly why the honest lever is scarcity-aware scheduling and siting — the production instances are power-seeking operators (Crusoe, Lancium, Soluna) and grid-interactive designs (Emerald AI, the 96 MW Aurora facility) [12, 13].

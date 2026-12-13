@@ -351,6 +351,92 @@ def test_nonprice_nan_cannot_become_a_ledger_verdict():
     _refuses(lambda: ledger(bad_job, Hall('home', 20000), Hall('away', 20000), CIRCUIT, pipeline_cut(bad_job)), 'finite')
 
 
+def test_distinct_inventories_required_before_pricing():
+    job = SpanJob(deadline_h=180)
+    home = Hall("A", 8192)
+    for away in (home, Hall("A", 9000), Hall(" A ", 8192), Hall("", 8192), Hall(None, 8192)):
+        _refuses(lambda: ledger(job, home, away, CIRCUIT, pipeline_cut(job)), "hall_id")
+    short = ledger(job, home, Hall("B", 8191), CIRCUIT, pipeline_cut(job))
+    assert short["decision"] == "escalate"
+    valid = ledger(job, home, Hall("B", 8192), CIRCUIT, pipeline_cut(job))
+    assert valid["decision"] == "stitch" and valid["stitch_tax"] == 0.0165
+
+
+def test_aliased_inventories_cannot_supply_a_stitch():
+    job = SpanJob(deadline_h=180)
+    cut = pipeline_cut(job)
+
+    def decide(a, b):
+        return ledger(job, Hall(a, 8192), Hall(b, 8192), CIRCUIT, cut)
+
+    for a, b in (("A", "a"), ("Hall-1", "HALL-1"), ("hall-1", "hall-1\u200b"),
+                 ("A", "\uff21"), ("rack-1", "r\u0430ck-1")):
+        _refuses(lambda: decide(a, b), "hall_id")
+        _refuses(lambda: decide(b, a), "hall_id")
+    for bad in (" B", "B ", "B\n", "B C", "\x00", "B\u200b", "B\u00a0", True):
+        _refuses(lambda: decide("A", bad), "away.hall_id")
+        _refuses(lambda: decide(bad, "A"), "home.hall_id")
+    recovered = decide("Hall-1.a_2", "hall-2.a_2")
+    assert recovered["decision"] == "stitch" and recovered["stitch_tax"] == 0.0165
+
+
+def test_bad_counts_and_transfer_rates_refused():
+    home, away = Hall("A", 8192), Hall("B", 8192)
+    cut = pipeline_cut(JOB)
+    for value in (-1, True, 0.5, float("inf")):
+        _refuses(lambda: ledger(JOB, home, Hall("B", value), CIRCUIT, cut), "free_gpus")
+        bad = dataclasses.replace(JOB, gpus_needed=value)
+        _refuses(lambda: ledger(bad, home, away, CIRCUIT, cut), "gpus_needed")
+    for field in ("wan_gbps", "step_time_s", "hours_at_full", "gpus_needed"):
+        bad = dataclasses.replace(JOB, **{field: 0})
+        _refuses(lambda: ledger(bad, home, away, CIRCUIT, cut), field)
+
+
+def test_cut_cannot_create_negative_or_infinite_overhead():
+    home, away = Hall("A", 8192), Hall("B", 8192)
+    cut = pipeline_cut(JOB)
+    for value in (-400, 0, True, "400", math.inf, math.nan, 10**400):
+        bad = Circuit(gbps=value)
+        _refuses(lambda: stitch_tax(JOB, bad, cut), "gbps")
+        _refuses(lambda: ledger(JOB, home, away, bad, cut), "gbps")
+    _refuses(lambda: stitch_tax(JOB, Circuit(rtt_ms=-1), cut), "rtt_ms")
+    _refuses(lambda: stitch_tax(JOB, CIRCUIT, pipeline_cut(JOB, -1)), "gb_over_cut_per_step")
+    _refuses(lambda: stitch_tax(JOB, CIRCUIT, dataclasses.replace(cut, crossings_per_step=-1)),
+             "crossings_per_step")
+    _refuses(lambda: stitch_tax(JOB, CIRCUIT, pipeline_cut(JOB, 1e308)), "finite")
+    assert stitch_tax(JOB, Circuit(rtt_ms=0), pipeline_cut(JOB, 0)) == 0
+
+
+def test_stitch_requires_gpus_in_both_halls():
+    for home in range(3):
+        for away in range(3):
+            job = SpanJob(gpus_needed=1)
+            row = ledger(job, Hall("A", home), Hall("B", away), CIRCUIT, pipeline_cut(job))
+            assert _opt(row, "stay")["feasible"] == (home > 0)
+            assert _opt(row, "move")["feasible"] == (away > 0)
+            assert not _opt(row, "stitch")["feasible"], row
+            assert _opt(row, "stitch")["dollars"] is None
+    for needed, home, away in [(2, 1, 1), (3, 3, 1), (3, 1, 2)]:
+        job = SpanJob(gpus_needed=needed)
+        row = ledger(job, Hall("A", home), Hall("B", away), CIRCUIT, pipeline_cut(job))
+        assert _opt(row, "stitch")["feasible"], row
+        assert f"{needed-away} GPUs home + {away} away" in _opt(row, "stitch")["note"]
+
+
+def test_power_and_cost_inputs_checked_even_when_option_unavailable():
+    home, away = Hall("A", 20000, price_mwh=-20), Hall("B", 0)
+    cut = pipeline_cut(JOB)
+    for bad in (-1, True, "1", math.nan, math.inf, 10**400):
+        for field in ("kw_per_gpu", "dollars_per_gpu_h", "egress_per_gb"):
+            job = dataclasses.replace(JOB, **{field: bad})
+            _refuses(lambda: ledger(job, home, away, CIRCUIT, cut), field)
+        circuit = Circuit(hold_dollars_per_h=bad)
+        _refuses(lambda: ledger(JOB, home, away, circuit, cut), "hold_dollars_per_h")
+    job = SpanJob(kw_per_gpu=0, dollars_per_gpu_h=0, egress_per_gb=0)
+    valid = ledger(job, home, away, Circuit(hold_dollars_per_h=0), cut)
+    assert valid["decision"] == "stay" and _opt(valid, "stay")["dollars"] == 0
+
+
 if __name__ == "__main__":
     for fn in sorted(k for k in dir() if k.startswith("test_")):
         globals()[fn]()

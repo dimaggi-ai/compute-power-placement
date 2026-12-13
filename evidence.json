@@ -33,7 +33,7 @@
     "README.md": {
       "source_type": "model-assumption",
       "location": "README.md",
-      "version_date": "2026-09-10 closure working tree; SHA-256 bound below",
+      "version_date": "2026-09-10 closure working tree; SHA-256 bound below | 2026-12-13 documented distinct span inventory and transfer-rate validation. Simulation figures unchanged.",
       "license_or_reuse": "Repository-authored analysis; third-party facts referenced, no new external raw data redistributed",
       "scope": "Local authoritative definition or claim. External provenance retained in SOURCES/REFERENCES and inline citations; scenario choices are not empirical measurements."
     }
@@ -237,7 +237,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "55bfe1dbc22a4a7ef9aefb98c04542366c4bcf943958ad2efba3331a9c74196f"
+      "sha256": "2c1ebee36844aa2651ca80a97209fee2f0043149b5194ac92687ed806e19cdde"
     }
   ]
 }
