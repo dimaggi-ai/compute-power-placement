@@ -74,19 +74,63 @@ def _strict_bool(name: str, val: Any) -> bool:
 def _positive_int(name: str, val: Any) -> int:
     if type(val) is not int or val < 1:
         raise ValueError(f"{name} must be a positive integer (int >= 1), got {val!r}")
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} exceeds finite float range, got {val!r}") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} exceeds finite float range, got {val!r}")
     return val
 
 
 def _finite_pos(name: str, val: Any, allow_zero: bool = False) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} exceeds finite float range, got {val!r}") from exc
+    if not math.isfinite(fval):
         raise ValueError(f"{name} must be a finite number, got {val!r}")
     if allow_zero:
-        if val < 0:
+        if fval < 0.0:
             raise ValueError(f"{name} must be >= 0, got {val!r}")
     else:
-        if val <= 0:
+        if fval <= 0.0:
             raise ValueError(f"{name} must be > 0, got {val!r}")
-    return float(val)
+    return fval
+
+
+def _require_finite(name: str, val: Any) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Refused: {name} must be a finite number, got {val!r}")
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"Refused: {name} exceeds finite float range, got {val!r}") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"Refused: {name} must be finite, got {val!r}")
+    return fval
+
+
+def _require_finite_nonneg(name: str, val: Any) -> float:
+    fval = _require_finite(name, val)
+    if fval < 0.0:
+        raise ValueError(f"Refused: {name} must be finite and >= 0, got {val!r}")
+    return fval
+
+
+def _require_positive_serialized(name: str, val: Any, ndigits: int) -> float:
+    fval = _require_finite(name, val)
+    if fval <= 0.0:
+        raise ValueError(f"Refused: {name} must be finite and > 0, got {val!r}")
+    rounded = round(fval, ndigits)
+    if not math.isfinite(rounded) or rounded <= 0.0:
+        raise ValueError(
+            f"Refused: {name} ({fval!r}) is non-positive or non-finite in serialized output "
+            f"(round(..., {ndigits}) == {rounded!r})"
+        )
+    return fval
 
 
 def _resolve_reference_date(reference_date: Optional[datetime.date]) -> datetime.date:
@@ -319,6 +363,21 @@ def validate_fabric_envelope(env: FabricEnvelope, reference_date: Optional[datet
         raise ValueError(
             f"Refused: {accelerators} accelerators exceeds single-fabric ceiling {max_acc}"
         )
+    _compute_envelope_power_mw(env)
+
+
+def _compute_envelope_power_mw(env: FabricEnvelope) -> Tuple[float, float]:
+    """Derive IT and facility power (MW) fail-closed against overflow or serialized zero."""
+    acc = float(env.accelerators)
+    it_kw = float(env.it_kw_per_accelerator.value)
+    overhead = float(env.network_storage_overhead_fraction.value)
+    pue = float(env.pue.value)
+
+    overhead_factor = _require_finite("network_storage_overhead_factor", 1.0 + overhead)
+    it_kw_total = _require_finite_nonneg("it_load_kw", acc * it_kw * overhead_factor)
+    it_mw = _require_positive_serialized("it_load_mw", it_kw_total / 1000.0, ndigits=3)
+    facility_mw = _require_positive_serialized("facility_power_mw", it_mw * pue, ndigits=3)
+    return it_mw, facility_mw
 
 
 def validate_workload_requirements(
@@ -444,6 +503,39 @@ class EnergizedShellAssessment:
     input_digest: str
     evidence_class: str = "SIMULATED"
 
+    def __post_init__(self) -> None:
+        _positive_int("accelerators", self.accelerators)
+        _require_positive_serialized("it_load_mw", self.it_load_mw, ndigits=3)
+        _require_positive_serialized("facility_power_mw", self.facility_power_mw, ndigits=3)
+        if self.conditional_goodput_proxy is not None:
+            _require_positive_serialized(
+                "conditional_goodput_proxy", self.conditional_goodput_proxy, ndigits=4
+            )
+        if self.conditional_useful_accelerators_per_mw is not None:
+            _require_positive_serialized(
+                "conditional_useful_accelerators_per_mw",
+                self.conditional_useful_accelerators_per_mw,
+                ndigits=2,
+            )
+        _require_finite_nonneg("grid_ready_weeks", self.grid_ready_weeks)
+        _require_finite_nonneg("stranded_weeks_grid_only", self.stranded_weeks_grid_only)
+        _require_finite_nonneg(
+            "stranded_silicon_cost_usd_grid_only", self.stranded_silicon_cost_usd_grid_only
+        )
+        if self.btm_ready_weeks is not None:
+            _require_finite_nonneg("btm_ready_weeks", self.btm_ready_weeks)
+        if self.btm_bridge_overlap_weeks is not None:
+            _require_finite_nonneg("btm_bridge_overlap_weeks", self.btm_bridge_overlap_weeks)
+        if self.btm_pre_delivery_cost_usd is not None:
+            _require_finite_nonneg("btm_pre_delivery_cost_usd", self.btm_pre_delivery_cost_usd)
+        if self.stranded_weeks_with_btm is not None:
+            _require_finite_nonneg("stranded_weeks_with_btm", self.stranded_weeks_with_btm)
+        if self.btm_bridge_cost_usd is not None:
+            _require_finite_nonneg("btm_bridge_cost_usd", self.btm_bridge_cost_usd)
+        if self.net_savings_with_btm_usd is not None:
+            _require_finite("net_savings_with_btm_usd", self.net_savings_with_btm_usd)
+        json.dumps(self.to_dict(), allow_nan=False)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "schema_version": "energized-shell-readiness/v1",
@@ -566,12 +658,7 @@ def evaluate_energized_shell(
         }
 
     # Power conversion: IT load includes accelerators + network/storage overhead; facility MW multiplies by PUE
-    it_mw = (
-        env.accelerators
-        * float(env.it_kw_per_accelerator.value)
-        * (1.0 + float(env.network_storage_overhead_fraction.value))
-    ) / 1000.0
-    facility_mw = it_mw * float(env.pue.value)
+    it_mw, facility_mw = _compute_envelope_power_mw(env)
 
     # Conditional instantaneous accelerator-equivalent proxy: withheld unless single fabric qualifies
     conditional_goodput: Optional[float] = None
@@ -579,8 +666,16 @@ def evaluate_energized_shell(
     if fabric_qual.qualified:
         oversub = float(env.scale_out_oversubscription.value)
         bw_pen = max(0.0, (400.0 - float(env.scale_out_bw_gbps.value)) / 2000.0)
-        conditional_goodput = max(0.25, min(0.95, (0.90 / (1.0 + 0.12 * (oversub - 1.0))) - bw_pen))
-        conditional_useful_per_mw = (env.accelerators * conditional_goodput) / facility_mw
+        conditional_goodput = _require_positive_serialized(
+            "conditional_goodput_proxy",
+            max(0.25, min(0.95, (0.90 / (1.0 + 0.12 * (oversub - 1.0))) - bw_pen)),
+            ndigits=4,
+        )
+        conditional_useful_per_mw = _require_positive_serialized(
+            "conditional_useful_accelerators_per_mw",
+            (float(env.accelerators) * conditional_goodput) / facility_mw,
+            ndigits=2,
+        )
 
     # Grid-only critical path across utility queue, LPT transformers, and switchgear
     grid_components = {
@@ -589,12 +684,16 @@ def evaluate_energized_shell(
         "mv_lv_switchgear": swg_wk,
     }
     grid_binding = max(grid_components, key=lambda k: grid_components[k])
-    grid_ready = grid_components[grid_binding]
-    stranded_grid = max(0.0, grid_ready - si_wk)
+    grid_ready = _require_finite_nonneg("grid_ready_weeks", grid_components[grid_binding])
+    stranded_grid = _require_finite_nonneg("stranded_weeks_grid_only", max(0.0, grid_ready - si_wk))
 
-    total_silicon_capex = env.accelerators * capex_acc
-    weekly_carry_usd = total_silicon_capex * (carry_rate / 52.0)
-    stranded_cost_grid = stranded_grid * weekly_carry_usd
+    total_silicon_capex = _require_finite_nonneg(
+        "total_silicon_capex_usd", float(env.accelerators) * capex_acc
+    )
+    weekly_carry_usd = _require_finite_nonneg("weekly_carry_usd", total_silicon_capex * (carry_rate / 52.0))
+    stranded_cost_grid = _require_finite_nonneg(
+        "stranded_silicon_cost_usd_grid_only", stranded_grid * weekly_carry_usd
+    )
 
     btm_ready: Optional[float] = None
     bridge_overlap_weeks: Optional[float] = None
@@ -611,24 +710,60 @@ def evaluate_energized_shell(
         assert pre_obligation_usd is not None
 
         # BTM still requires MV/LV switchgear inside the building envelope
-        btm_ready = max(dep_wk, swg_wk)
+        btm_ready = _require_finite_nonneg("btm_ready_weeks", max(dep_wk, swg_wk))
         # Effective energized date with BTM cannot be worse than waiting for the grid itself
-        effective_ready_with_btm = min(grid_ready, btm_ready)
-        stranded_btm = max(0.0, effective_ready_with_btm - si_wk)
+        effective_ready_with_btm = _require_finite_nonneg(
+            "effective_ready_with_btm", min(grid_ready, btm_ready)
+        )
+        stranded_btm = _require_finite_nonneg(
+            "stranded_weeks_with_btm", max(0.0, effective_ready_with_btm - si_wk)
+        )
 
         # Full IT load is charged ONLY during the overlap after both silicon AND BTM are ready, until grid arrives
-        bridge_overlap_weeks = max(0.0, grid_ready - max(si_wk, btm_ready))
-        energy_premium = max(0.0, btm_mwh - grid_mwh) * facility_mw * (bridge_overlap_weeks * 168.0)
+        bridge_overlap_weeks = _require_finite_nonneg(
+            "btm_bridge_overlap_weeks", max(0.0, grid_ready - max(si_wk, btm_ready))
+        )
+        bridge_overlap_hours = _require_finite_nonneg(
+            "btm_bridge_overlap_hours", bridge_overlap_weeks * 168.0
+        )
+        energy_premium_per_mwh = _require_finite_nonneg(
+            "btm_energy_premium_usd_per_mwh", max(0.0, btm_mwh - grid_mwh)
+        )
+        energy_premium_per_hour = _require_finite_nonneg(
+            "btm_energy_premium_usd_per_hour", energy_premium_per_mwh * facility_mw
+        )
+        energy_premium = _require_finite_nonneg(
+            "btm_energy_premium_usd", energy_premium_per_hour * bridge_overlap_hours
+        )
 
         # Optional pre-delivery standby draw or fixed take-or-pay obligation charged separately before silicon arrives
-        pre_delivery_weeks = max(0.0, min(si_wk, grid_ready) - btm_ready)
-        btm_pre_delivery_cost = (
-            btm_mwh * pre_standby_mw * (pre_delivery_weeks * 168.0)
-        ) + pre_obligation_usd
+        pre_delivery_weeks = _require_finite_nonneg(
+            "btm_pre_delivery_weeks", max(0.0, min(si_wk, grid_ready) - btm_ready)
+        )
+        pre_delivery_hours = _require_finite_nonneg(
+            "btm_pre_delivery_hours", pre_delivery_weeks * 168.0
+        )
+        pre_delivery_standby_rate = _require_finite_nonneg(
+            "btm_pre_delivery_standby_usd_per_hour", btm_mwh * pre_standby_mw
+        )
+        pre_delivery_energy_cost = _require_finite_nonneg(
+            "btm_pre_delivery_energy_cost_usd", pre_delivery_standby_rate * pre_delivery_hours
+        )
+        btm_pre_delivery_cost = _require_finite_nonneg(
+            "btm_pre_delivery_cost_usd", pre_delivery_energy_cost + pre_obligation_usd
+        )
 
-        btm_cost = (facility_mw * btm_capex_mw) + energy_premium + btm_pre_delivery_cost
-        avoided_stranded_cost = (stranded_grid - stranded_btm) * weekly_carry_usd
-        net_savings = avoided_stranded_cost - btm_cost
+        btm_capex_cost = _require_finite_nonneg("btm_capex_cost_usd", facility_mw * btm_capex_mw)
+        btm_cost = _require_finite_nonneg(
+            "btm_bridge_cost_usd", btm_capex_cost + energy_premium + btm_pre_delivery_cost
+        )
+        avoided_stranded_weeks = _require_finite_nonneg(
+            "avoided_stranded_weeks", stranded_grid - stranded_btm
+        )
+        avoided_stranded_cost = _require_finite_nonneg(
+            "avoided_stranded_cost_usd", avoided_stranded_weeks * weekly_carry_usd
+        )
+        net_savings = _require_finite("net_savings_with_btm_usd", avoided_stranded_cost - btm_cost)
 
     # Standalone electrical-readiness verdict (kept distinct from coherent fabric qualification)
     if stranded_grid <= max_strand:

@@ -13,6 +13,7 @@ from readiness.cli import default_campus_envelope, main as cli_main
 from readiness.energized_shell import (
     BtmBridgeSpec,
     DatedMetric,
+    EnergizedShellAssessment,
     FabricEnvelope,
     GridMepSchedule,
     WorkloadFabricRequirements,
@@ -375,6 +376,254 @@ class TestEnergizedShellReadiness(unittest.TestCase):
         self.assertEqual(len(payload["input_digest"]), 64)
         # Re-serialize strictly with allow_nan=False to verify no NaN/Infinity leaked
         json.dumps(payload, allow_nan=False)
+
+    def test_switchgear_binding_blocks_btm_bridge_and_caps_btm_readiness(self) -> None:
+        env = default_campus_envelope()
+
+        # Switchgear binding grid cannot be bridged by BTM because BTM still requires MV/LV switchgear
+        res_swg_grid = evaluate_energized_shell(
+            env,
+            GridMepSchedule(
+                silicon_delivery_weeks=40.0,
+                utility_interconnection_weeks=60.0,
+                lpt_transformer_weeks=70.0,
+                mv_lv_switchgear_weeks=120.0,
+            ),
+            BtmBridgeSpec(
+                enabled=True,
+                deployment_weeks=50.0,
+                btm_energy_usd_per_mwh=200.0,
+                bridge_capex_usd_per_mw=0.0,
+            ),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_swg_grid.grid_binding_constraint, "mv_lv_switchgear")
+        self.assertEqual(res_swg_grid.grid_ready_weeks, 120.0)
+        self.assertEqual(res_swg_grid.btm_ready_weeks, 120.0)
+        self.assertEqual(res_swg_grid.btm_bridge_overlap_weeks, 0.0)
+        self.assertEqual(res_swg_grid.stranded_weeks_grid_only, 80.0)
+        self.assertEqual(res_swg_grid.stranded_weeks_with_btm, 80.0)
+        self.assertEqual(res_swg_grid.net_savings_with_btm_usd, 0.0)
+        self.assertEqual(res_swg_grid.electrical_readiness_verdict, "REFUSE_STRANDED")
+        self.assertEqual(res_swg_grid.gate_decision, "REFUSE_STRANDED")
+        json.dumps(json.loads(res_swg_grid.to_json()), allow_nan=False)
+
+        # When utility binds grid but switchgear exceeds BTM deployment, switchgear governs BTM readiness
+        res_swg_btm = evaluate_energized_shell(
+            env,
+            GridMepSchedule(
+                silicon_delivery_weeks=70.0,
+                utility_interconnection_weeks=150.0,
+                lpt_transformer_weeks=90.0,
+                mv_lv_switchgear_weeks=110.0,
+                max_tolerable_stranded_weeks=45.0,
+            ),
+            BtmBridgeSpec(
+                enabled=True,
+                deployment_weeks=60.0,
+                btm_energy_usd_per_mwh=200.0,
+                bridge_capex_usd_per_mw=0.0,
+            ),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_swg_btm.grid_binding_constraint, "utility_interconnection")
+        self.assertEqual(res_swg_btm.btm_ready_weeks, 110.0)
+        self.assertEqual(res_swg_btm.btm_bridge_overlap_weeks, 40.0)
+        self.assertEqual(res_swg_btm.stranded_weeks_with_btm, 40.0)
+        self.assertGreater(res_swg_btm.net_savings_with_btm_usd or 0.0, 0.0)
+        self.assertEqual(res_swg_btm.electrical_readiness_verdict, "CONDITIONAL_BTM_BRIDGE")
+        self.assertEqual(res_swg_btm.gate_decision, "CONDITIONAL_BTM_BRIDGE")
+        json.dumps(json.loads(res_swg_btm.to_json()), allow_nan=False)
+
+    def test_extreme_finite_inputs_overflow_effectively_zero_power_and_strict_serialization(self) -> None:
+        env = default_campus_envelope()
+
+        # Extreme capex_usd_per_accelerator overflowing carry/savings must raise ValueError before verdict
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(100, 130, 70, 60, capex_usd_per_accelerator=1e308),
+                BtmBridgeSpec(True, 60, 200, 0),
+                reference_date=REF_DATE,
+            )
+        # Carry overflow must also be refused on PASS_GRID schedules (even when stranded_grid == 0)
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(150, 130, 70, 60, capex_usd_per_accelerator=1e308),
+                reference_date=REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(100, 130, 70, 60, annual_financing_carry_rate=1e308),
+                BtmBridgeSpec(True, 60, 200, 0),
+                reference_date=REF_DATE,
+            )
+
+        # Tiny or huge it_kw_per_accelerator yielding zero serialized power, inf proxy, or NaN
+        for extreme_kw in (1e-320, 1e-8, 1e308):
+            bad_env = FabricEnvelope(
+                **{**env.__dict__, "it_kw_per_accelerator": DatedMetric(extreme_kw, "extreme", "2026-06-01")}
+            )
+            with self.assertRaises(ValueError):
+                validate_fabric_envelope(bad_env, REF_DATE)
+            with self.assertRaises(ValueError):
+                evaluate_energized_shell(
+                    bad_env,
+                    GridMepSchedule(100, 130, 70, 60),
+                    BtmBridgeSpec(True, 60, 200, 0),
+                    reference_date=REF_DATE,
+                )
+            # Refused even when the fabric fails workload qualification
+            bad_unqual_env = FabricEnvelope(
+                **{**bad_env.__dict__, "scale_out_bw_gbps": DatedMetric(1e-9, "tiny link", "2026-06-01")}
+            )
+            with self.assertRaises(ValueError):
+                evaluate_energized_shell(
+                    bad_unqual_env,
+                    GridMepSchedule(100, 101, 70, 60),
+                    reference_date=REF_DATE,
+                )
+
+        # Single accelerator with 1e308 kW has finite facility_mw but proxy rounds to 0.0 -> refused
+        single_huge_kw = FabricEnvelope(
+            **{
+                **env.__dict__,
+                "accelerators": 1,
+                "it_kw_per_accelerator": DatedMetric(1e308, "extreme", "2026-06-01"),
+            }
+        )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                single_huge_kw,
+                GridMepSchedule(100, 101, 70, 60),
+                reference_date=REF_DATE,
+            )
+
+        # Power overflow via pue or overhead fraction
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                FabricEnvelope(**{**env.__dict__, "pue": DatedMetric(1e308, "extreme", "2026-06-01")}),
+                GridMepSchedule(100, 101, 70, 60),
+                reference_date=REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                FabricEnvelope(
+                    **{
+                        **env.__dict__,
+                        "network_storage_overhead_fraction": DatedMetric(1e308, "extreme", "2026-06-01"),
+                    }
+                ),
+                GridMepSchedule(100, 101, 70, 60),
+                reference_date=REF_DATE,
+            )
+
+        # Intermediate arithmetic overflows in BTM energy, capex, standby, pre-delivery hours, and stranding
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(100, 130, 70, 60),
+                BtmBridgeSpec(True, 60, btm_energy_usd_per_mwh=1e308, bridge_capex_usd_per_mw=0),
+                reference_date=REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(100, 130, 70, 60),
+                BtmBridgeSpec(True, 130, btm_energy_usd_per_mwh=1e308, bridge_capex_usd_per_mw=0),
+                reference_date=REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(100, 130, 70, 60),
+                BtmBridgeSpec(True, 60, 200, bridge_capex_usd_per_mw=1e308),
+                reference_date=REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(100, 130, 70, 60),
+                BtmBridgeSpec(True, 60, 200, 0, pre_delivery_standby_mw=1e308),
+                reference_date=REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(1e308, 1e308, 70, 60),
+                BtmBridgeSpec(True, 60, 200, 0),
+                reference_date=REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(100, 1e308, 70, 60),
+                reference_date=REF_DATE,
+            )
+
+        # Oversized integers (> float range) must raise ValueError rather than OverflowError
+        big_int = 10**400
+        with self.assertRaises(ValueError):
+            validate_fabric_envelope(
+                FabricEnvelope(
+                    **{
+                        **env.__dict__,
+                        "accelerators": big_int,
+                        "max_accelerators_per_fabric": DatedMetric(big_int, "huge", "2026-06-01"),
+                    }
+                ),
+                REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            validate_fabric_envelope(
+                FabricEnvelope(
+                    **{**env.__dict__, "it_kw_per_accelerator": DatedMetric(big_int, "huge", "2026-06-01")}
+                ),
+                REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(100, 130, 70, 60, capex_usd_per_accelerator=big_int),
+                reference_date=REF_DATE,
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env,
+                GridMepSchedule(100, 130, 70, 60),
+                BtmBridgeSpec(True, 60, btm_energy_usd_per_mwh=big_int, bridge_capex_usd_per_mw=0),
+                reference_date=REF_DATE,
+            )
+
+        # Normal bridge and large non-overflowing finite inputs remain valid and strictly JSON-serializable
+        res_normal = evaluate_energized_shell(
+            env,
+            GridMepSchedule(100, 130, 70, 60),
+            BtmBridgeSpec(True, 60, 200, 0),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_normal.gate_decision, "CONDITIONAL_BTM_BRIDGE")
+        self.assertAlmostEqual(res_normal.net_savings_with_btm_usd or 0.0, 24_966_283.21, places=2)
+        json.dumps(json.loads(res_normal.to_json()), allow_nan=False)
+
+        res_large_valid = evaluate_energized_shell(
+            env,
+            GridMepSchedule(100, 130, 70, 60, capex_usd_per_accelerator=1e12),
+            BtmBridgeSpec(True, 60, 200, 0),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_large_valid.gate_decision, "CONDITIONAL_BTM_BRIDGE")
+        self.assertTrue(math.isfinite(res_large_valid.stranded_silicon_cost_usd_grid_only))
+        self.assertTrue(math.isfinite(res_large_valid.net_savings_with_btm_usd or math.nan))
+        json.dumps(json.loads(res_large_valid.to_json()), allow_nan=False)
+
+        # Direct EnergizedShellAssessment construction also refuses non-finite or effectively zero fields
+        with self.assertRaises(ValueError):
+            EnergizedShellAssessment(**{**res_normal.__dict__, "net_savings_with_btm_usd": math.inf})
+        with self.assertRaises(ValueError):
+            EnergizedShellAssessment(**{**res_normal.__dict__, "facility_power_mw": 1e-10})
 
 
 if __name__ == "__main__":
