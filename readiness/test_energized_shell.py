@@ -1,8 +1,11 @@
-"""Unit and boundary tests for energized-shell readiness and BTM bridging."""
+"""Unit and regression tests for energized-shell readiness and BTM bridging."""
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import io
+import json
 import math
 import unittest
 
@@ -12,7 +15,10 @@ from readiness.energized_shell import (
     DatedMetric,
     FabricEnvelope,
     GridMepSchedule,
+    WorkloadFabricRequirements,
+    default_workload_requirements,
     evaluate_energized_shell,
+    qualify_fabric_for_workload,
     validate_fabric_envelope,
 )
 
@@ -43,34 +49,306 @@ class TestEnergizedShellReadiness(unittest.TestCase):
         # Case 1: Grid ready before silicon arrives -> PASS_GRID
         res_pass = evaluate_energized_shell(
             env,
-            GridMepSchedule(silicon_delivery_weeks=150.0, utility_interconnection_weeks=140.0, lpt_transformer_weeks=120.0, mv_lv_switchgear_weeks=64.0),
+            GridMepSchedule(
+                silicon_delivery_weeks=150.0,
+                utility_interconnection_weeks=140.0,
+                lpt_transformer_weeks=120.0,
+                mv_lv_switchgear_weeks=64.0,
+            ),
             reference_date=REF_DATE,
         )
+        self.assertEqual(res_pass.electrical_readiness_verdict, "PASS_GRID")
         self.assertEqual(res_pass.gate_decision, "PASS_GRID")
+        self.assertTrue(res_pass.coherent_fabric_qualified)
         self.assertEqual(res_pass.stranded_weeks_grid_only, 0.0)
 
         # Case 2: 4-year utility queue strands silicon -> BTM bridge saves carrying cost -> CONDITIONAL_BTM_BRIDGE
         res_btm = evaluate_energized_shell(
             env,
-            GridMepSchedule(silicon_delivery_weeks=70.0, utility_interconnection_weeks=208.0, lpt_transformer_weeks=140.0, mv_lv_switchgear_weeks=64.0),
+            GridMepSchedule(
+                silicon_delivery_weeks=70.0,
+                utility_interconnection_weeks=208.0,
+                lpt_transformer_weeks=140.0,
+                mv_lv_switchgear_weeks=64.0,
+            ),
             BtmBridgeSpec(enabled=True, deployment_weeks=78.0),
             reference_date=REF_DATE,
         )
+        self.assertEqual(res_btm.electrical_readiness_verdict, "CONDITIONAL_BTM_BRIDGE")
         self.assertEqual(res_btm.gate_decision, "CONDITIONAL_BTM_BRIDGE")
         self.assertEqual(res_btm.grid_binding_constraint, "utility_interconnection")
+        self.assertEqual(res_btm.btm_bridge_overlap_weeks, 130.0)
         self.assertGreater(res_btm.net_savings_with_btm_usd or 0.0, 0.0)
 
         # Case 3: No BTM available and switchgear/grid strands silicon past limit -> REFUSE_STRANDED
         res_ref = evaluate_energized_shell(
             env,
-            GridMepSchedule(silicon_delivery_weeks=40.0, utility_interconnection_weeks=208.0, lpt_transformer_weeks=140.0, mv_lv_switchgear_weeks=80.0),
+            GridMepSchedule(
+                silicon_delivery_weeks=40.0,
+                utility_interconnection_weeks=208.0,
+                lpt_transformer_weeks=140.0,
+                mv_lv_switchgear_weeks=80.0,
+            ),
             BtmBridgeSpec(enabled=False),
             reference_date=REF_DATE,
         )
+        self.assertEqual(res_ref.electrical_readiness_verdict, "REFUSE_STRANDED")
         self.assertEqual(res_ref.gate_decision, "REFUSE_STRANDED")
         self.assertGreater(res_ref.stranded_silicon_cost_usd_grid_only, 0.0)
 
-    def test_oversubscribed_fabric_lowers_useful_accelerators_per_mw(self) -> None:
+    def test_as_mw_1_btm_overlap_timing_regimes_and_pre_delivery_charges(self) -> None:
+        env = default_campus_envelope()
+
+        # Probe 1: BTM ready BEFORE silicon arrives (60 < 100 < 130) -> only 30 overlap weeks charged at full IT load
+        res_before = evaluate_energized_shell(
+            env,
+            GridMepSchedule(100, 130, 70, 60),
+            BtmBridgeSpec(True, 60, 200, 0),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_before.btm_bridge_overlap_weeks, 30.0)
+        self.assertEqual(res_before.stranded_weeks_with_btm, 0.0)
+        self.assertEqual(res_before.btm_pre_delivery_cost_usd, 0.0)
+        self.assertAlmostEqual(res_before.btm_bridge_cost_usd or 0.0, 21_350_024.48, places=2)
+        self.assertAlmostEqual(res_before.net_savings_with_btm_usd or 0.0, 24_966_283.21, places=2)
+        self.assertEqual(res_before.electrical_readiness_verdict, "CONDITIONAL_BTM_BRIDGE")
+        self.assertEqual(res_before.gate_decision, "CONDITIONAL_BTM_BRIDGE")
+
+        # Separate pre-delivery standby draw and fixed obligation are charged explicitly when configured
+        res_standby = evaluate_energized_shell(
+            env,
+            GridMepSchedule(100, 130, 70, 60),
+            BtmBridgeSpec(
+                True,
+                60,
+                200,
+                0,
+                pre_delivery_standby_mw=1.0,
+                pre_delivery_obligation_usd=500_000.0,
+            ),
+            reference_date=REF_DATE,
+        )
+        # 40 pre-delivery weeks * 168 h * 1.0 MW * $200/MWh + $500k = $1,844,000.00
+        self.assertAlmostEqual(res_standby.btm_pre_delivery_cost_usd or 0.0, 1_844_000.00, places=2)
+        self.assertAlmostEqual(
+            (res_standby.btm_bridge_cost_usd or 0.0) - (res_before.btm_bridge_cost_usd or 0.0),
+            1_844_000.00,
+            places=2,
+        )
+
+        # Probe 2: BTM ready AT silicon arrival (100 == 100 < 130) -> 30 overlap weeks, 0 pre-delivery weeks
+        res_at_si = evaluate_energized_shell(
+            env,
+            GridMepSchedule(100, 130, 70, 60),
+            BtmBridgeSpec(True, 100, 200, 0, pre_delivery_standby_mw=2.0),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_at_si.btm_bridge_overlap_weeks, 30.0)
+        self.assertEqual(res_at_si.stranded_weeks_with_btm, 0.0)
+        self.assertEqual(res_at_si.btm_pre_delivery_cost_usd, 0.0)
+        self.assertAlmostEqual(res_at_si.btm_bridge_cost_usd or 0.0, 21_350_024.48, places=2)
+        self.assertEqual(res_at_si.gate_decision, "CONDITIONAL_BTM_BRIDGE")
+
+        # Probe 3: BTM ready AFTER silicon arrival (100 < 110 < 130) -> 20 overlap weeks, 10 stranded weeks
+        res_after_si = evaluate_energized_shell(
+            env,
+            GridMepSchedule(100, 130, 70, 60),
+            BtmBridgeSpec(True, 110, 200, 0),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_after_si.btm_bridge_overlap_weeks, 20.0)
+        self.assertEqual(res_after_si.stranded_weeks_with_btm, 10.0)
+        self.assertAlmostEqual(
+            res_after_si.btm_bridge_cost_usd or 0.0,
+            135.0 * res_after_si.facility_power_mw * (20.0 * 168.0),
+            places=2,
+        )
+        self.assertEqual(res_after_si.gate_decision, "CONDITIONAL_BTM_BRIDGE")
+
+        # Probe 4: BTM ready AT grid arrival (130 == 130) -> 0 overlap weeks, cannot recommend BTM
+        res_at_grid = evaluate_energized_shell(
+            env,
+            GridMepSchedule(100, 130, 70, 60),
+            BtmBridgeSpec(True, 130, 200, 0),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_at_grid.btm_bridge_overlap_weeks, 0.0)
+        self.assertEqual(res_at_grid.stranded_weeks_with_btm, 30.0)
+        self.assertEqual(res_at_grid.net_savings_with_btm_usd, 0.0)
+        self.assertEqual(res_at_grid.gate_decision, "REFUSE_STRANDED")
+
+        # Probe 5: BTM ready AFTER grid arrival (150 > 130) -> 0 overlap weeks, effective stranding capped at grid
+        res_after_grid = evaluate_energized_shell(
+            env,
+            GridMepSchedule(100, 130, 70, 60),
+            BtmBridgeSpec(True, 150, 200, 0),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_after_grid.btm_bridge_overlap_weeks, 0.0)
+        self.assertEqual(res_after_grid.stranded_weeks_with_btm, 30.0)
+        self.assertEqual(res_after_grid.gate_decision, "REFUSE_STRANDED")
+
+    def test_as_mw_2_strict_boolean_validation_for_btm_and_single_site(self) -> None:
+        env = default_campus_envelope()
+        for bad_bool in ("false", "true", "", 1, 0, None):
+            with self.assertRaises(ValueError):
+                BtmBridgeSpec(enabled=bad_bool)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                FabricEnvelope(**{**env.__dict__, "single_coherent_site": bad_bool})  # type: ignore[arg-type]
+
+        # Explicit False disables bridge on demo schedule -> REFUSE_STRANDED
+        res_disabled = evaluate_energized_shell(
+            env,
+            GridMepSchedule(70, 208, 140, 64),
+            BtmBridgeSpec(enabled=False),
+            reference_date=REF_DATE,
+        )
+        self.assertEqual(res_disabled.gate_decision, "REFUSE_STRANDED")
+        self.assertIsNone(res_disabled.btm_ready_weeks)
+        self.assertIsNone(res_disabled.net_savings_with_btm_usd)
+
+    def test_as_mw_3_fabric_structural_validation_and_workload_qualification_separation(self) -> None:
+        env = default_campus_envelope()
+        sched = GridMepSchedule(100, 101, 70, 60)
+
+        # Non-int, bool, or out-of-range domain size & max_accelerators refused
+        for bad_domain in (0.5, True, False, 0, -8, 1_000_000, 32769):
+            with self.assertRaises(ValueError):
+                evaluate_energized_shell(
+                    FabricEnvelope(
+                        **{**env.__dict__, "scale_up_domain_size": DatedMetric(bad_domain, "bad", "2026-06-01")}  # type: ignore[arg-type]
+                    ),
+                    sched,
+                    reference_date=REF_DATE,
+                )
+        for bad_max in (16384.5, True, 0):
+            with self.assertRaises(ValueError):
+                evaluate_energized_shell(
+                    FabricEnvelope(
+                        **{**env.__dict__, "max_accelerators_per_fabric": DatedMetric(bad_max, "bad", "2026-06-01")}  # type: ignore[arg-type]
+                    ),
+                    sched,
+                    reference_date=REF_DATE,
+                )
+
+        # Invalid failure_domains refused
+        for bad_fd in ((), (None,), (" ",), ("substation-a", ""), ["substation-a"]):
+            with self.assertRaises(ValueError):
+                evaluate_energized_shell(
+                    FabricEnvelope(**{**env.__dict__, "failure_domains": bad_fd}),  # type: ignore[arg-type]
+                    sched,
+                    reference_date=REF_DATE,
+                )
+
+        # 1e-9 Gbps scale-out fails coherent fabric qualification while preserving standalone electrical verdict
+        unqual_scale_out = FabricEnvelope(
+            **{**env.__dict__, "scale_out_bw_gbps": DatedMetric(1e-9, "tiny link", "2026-06-01")}
+        )
+        res_unqual = evaluate_energized_shell(unqual_scale_out, sched, reference_date=REF_DATE)
+        self.assertEqual(res_unqual.electrical_readiness_verdict, "PASS_GRID")
+        self.assertFalse(res_unqual.coherent_fabric_qualified)
+        self.assertEqual(res_unqual.gate_decision, "REFUSE_UNQUALIFIED_FABRIC")
+        self.assertIsNone(res_unqual.conditional_useful_accelerators_per_mw)
+        self.assertIsNone(res_unqual.conditional_goodput_proxy)
+        self.assertTrue(any("scale_out_bw_gbps" in f for f in res_unqual.fabric_qualification_failures))
+
+        # Scale-up bandwidth and checkpoint bandwidth below workload minima are also refused as unqualified
+        unqual_scale_up = FabricEnvelope(
+            **{**env.__dict__, "scale_up_bw_gbps_unidir": DatedMetric(100.0, "weak scale-up", "2026-06-01")}
+        )
+        res_su = evaluate_energized_shell(unqual_scale_up, sched, reference_date=REF_DATE)
+        self.assertFalse(res_su.coherent_fabric_qualified)
+        self.assertEqual(res_su.gate_decision, "REFUSE_UNQUALIFIED_FABRIC")
+        self.assertIsNone(res_su.conditional_useful_accelerators_per_mw)
+
+        unqual_ckpt = FabricEnvelope(
+            **{**env.__dict__, "checkpoint_bw_gbps": DatedMetric(10.0, "weak checkpoint", "2026-06-01")}
+        )
+        res_ck = evaluate_energized_shell(unqual_ckpt, sched, reference_date=REF_DATE)
+        self.assertFalse(res_ck.coherent_fabric_qualified)
+        self.assertEqual(res_ck.gate_decision, "REFUSE_UNQUALIFIED_FABRIC")
+        self.assertIsNone(res_ck.conditional_useful_accelerators_per_mw)
+
+        # Custom relaxed workload allows explicit re-qualification
+        relaxed = WorkloadFabricRequirements(
+            workload_id="relaxed-inference",
+            min_scale_up_domain_size=default_workload_requirements().min_scale_up_domain_size,
+            min_scale_up_bw_gbps_unidir=DatedMetric(50.0, "low scale-up min", "2026-06-01"),
+            min_scale_out_bw_gbps=default_workload_requirements().min_scale_out_bw_gbps,
+            max_scale_out_oversubscription=default_workload_requirements().max_scale_out_oversubscription,
+            min_checkpoint_bw_gbps=default_workload_requirements().min_checkpoint_bw_gbps,
+        )
+        qual_ok = qualify_fabric_for_workload(unqual_scale_up, requirements=relaxed, reference_date=REF_DATE)
+        self.assertTrue(qual_ok.qualified)
+
+    def test_as_mw_4_canonical_dates_allowed_evidence_classes_and_input_identity(self) -> None:
+        env = default_campus_envelope()
+        sched = GridMepSchedule(100, 101, 70, 60)
+
+        # Reject non-canonical ISO week dates and invalid date formats
+        for bad_date in ("2026-W23-1", "20260601", "2026-6-1", "2027-01-01", "not-a-date", 20260601):
+            with self.assertRaises(ValueError):
+                evaluate_energized_shell(
+                    FabricEnvelope(
+                        **{**env.__dict__, "scale_up_domain_size": DatedMetric(72, "test", bad_date, "EXTERNAL")}  # type: ignore[arg-type]
+                    ),
+                    sched,
+                    reference_date=REF_DATE,
+                )
+
+        # Reject empty or disallowed evidence classes
+        for bad_ev in ("", " ", "UNKNOWN", "external", None):
+            with self.assertRaises(ValueError):
+                evaluate_energized_shell(
+                    FabricEnvelope(
+                        **{**env.__dict__, "scale_up_domain_size": DatedMetric(72, "test", "2026-06-01", bad_ev)}  # type: ignore[arg-type]
+                    ),
+                    sched,
+                    reference_date=REF_DATE,
+                )
+
+        # Verdict report carries complete dated assumptions_snapshot, schedule, pricing, reference_date & input_digest
+        r_a = evaluate_energized_shell(env, GridMepSchedule(100, 101, 70, 60, grid_energy_usd_per_mwh=65.0), reference_date=REF_DATE)
+        r_b = evaluate_energized_shell(env, GridMepSchedule(100, 101, 70, 60, grid_energy_usd_per_mwh=75.0), reference_date=REF_DATE)
+        d_a = r_a.to_dict()
+        d_b = r_b.to_dict()
+
+        self.assertEqual(d_a["reference_date"], "2026-12-26")
+        self.assertEqual(len(d_a["input_digest"]), 64)
+        self.assertNotEqual(d_a["input_digest"], d_b["input_digest"])
+        self.assertEqual(d_a["pricing"]["grid_energy_usd_per_mwh"], 65.0)
+        self.assertEqual(d_b["pricing"]["grid_energy_usd_per_mwh"], 75.0)
+        self.assertEqual(d_a["schedule"]["utility_interconnection_weeks"], 101.0)
+        self.assertEqual(
+            d_a["assumptions_snapshot"]["fabric_envelope"]["scale_up_domain_size"]["as_of"],
+            "2026-01-15",
+        )
+        self.assertIn("instantaneous_accelerator_equivalents_per_facility_mw", d_a["capacity_metric_units"])
+        self.assertIn("accelerator-hours", d_a["capacity_metric_units"])
+
+        # Reject non-canonical dates and invalid evidence classes on schedule and BTM specs too
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(env, GridMepSchedule(100, 101, 70, 60, as_of="2026-W23-1"), reference_date=REF_DATE)
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(env, GridMepSchedule(100, 101, 70, 60, evidence_class=""), reference_date=REF_DATE)
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env, sched, BtmBridgeSpec(enabled=True, as_of="2026-W23-1"), reference_date=REF_DATE
+            )
+        with self.assertRaises(ValueError):
+            evaluate_energized_shell(
+                env, sched, BtmBridgeSpec(enabled=True, evidence_class=""), reference_date=REF_DATE
+            )
+
+        # Strict JSON round-trip (allow_nan=False)
+        parsed = json.loads(r_a.to_json())
+        self.assertEqual(parsed["input_digest"], d_a["input_digest"])
+
+        # Distinct BTM presence (None vs disabled) yields distinct input_digest
+        r_btm_off = evaluate_energized_shell(env, sched, BtmBridgeSpec(enabled=False), reference_date=REF_DATE)
+        self.assertNotEqual(r_a.input_digest, r_btm_off.input_digest)
+
+    def test_oversubscribed_fabric_lowers_conditional_useful_accelerators_per_mw(self) -> None:
         nb = default_campus_envelope(16384)
         ov = FabricEnvelope(
             **{**nb.__dict__, "scale_out_oversubscription": DatedMetric(4.0, "4:1 oversubscribed", "2026-06-01")}
@@ -78,10 +356,25 @@ class TestEnergizedShellReadiness(unittest.TestCase):
         sched = GridMepSchedule(150.0, 140.0, 120.0, 64.0)
         r_nb = evaluate_energized_shell(nb, sched, reference_date=REF_DATE)
         r_ov = evaluate_energized_shell(ov, sched, reference_date=REF_DATE)
-        self.assertLess(r_ov.useful_accelerators_per_facility_mw, r_nb.useful_accelerators_per_facility_mw)
+        self.assertIsNotNone(r_nb.conditional_useful_accelerators_per_mw)
+        self.assertIsNotNone(r_ov.conditional_useful_accelerators_per_mw)
+        self.assertLess(
+            r_ov.conditional_useful_accelerators_per_mw or 0.0,
+            r_nb.conditional_useful_accelerators_per_mw or 0.0,
+        )
 
-    def test_cli_demo_exits_zero(self) -> None:
-        self.assertEqual(cli_main(["demo"]), 0)
+    def test_cli_demo_exits_zero_and_emits_strict_json(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["demo"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["gate_decision"], "CONDITIONAL_BTM_BRIDGE")
+        self.assertEqual(payload["electrical_readiness_verdict"], "CONDITIONAL_BTM_BRIDGE")
+        self.assertTrue(payload["coherent_fabric_qualified"])
+        self.assertEqual(len(payload["input_digest"]), 64)
+        # Re-serialize strictly with allow_nan=False to verify no NaN/Infinity leaked
+        json.dumps(payload, allow_nan=False)
 
 
 if __name__ == "__main__":
