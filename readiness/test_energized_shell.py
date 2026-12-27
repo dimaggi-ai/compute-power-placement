@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
 import io
 import json
 import math
 import unittest
+from dataclasses import replace
 
 from readiness.cli import default_campus_envelope, main as cli_main
 from readiness.energized_shell import (
+    LEAD_TIME_BENCHMARKS,
     BtmBridgeSpec,
     DatedMetric,
     EnergizedShellAssessment,
@@ -494,11 +497,16 @@ class TestEnergizedShellReadiness(unittest.TestCase):
                 "it_kw_per_accelerator": DatedMetric(1e308, "extreme", "2026-06-01"),
             }
         )
-        with self.assertRaises(ValueError):
+        single_worker = replace(
+            default_workload_requirements(),
+            min_scale_up_domain_size=DatedMetric(1, "Single device workload", "2026-06-01"),
+        )
+        with self.assertRaisesRegex(ValueError, "conditional_useful_accelerators_per_mw"):
             evaluate_energized_shell(
                 single_huge_kw,
                 GridMepSchedule(100, 101, 70, 60),
                 reference_date=REF_DATE,
+                workload_requirements=single_worker,
             )
 
         # Power overflow via pue or overhead fraction
@@ -624,6 +632,169 @@ class TestEnergizedShellReadiness(unittest.TestCase):
             EnergizedShellAssessment(**{**res_normal.__dict__, "net_savings_with_btm_usd": math.inf})
         with self.assertRaises(ValueError):
             EnergizedShellAssessment(**{**res_normal.__dict__, "facility_power_mw": 1e-10})
+
+
+class TestReadinessBoundaries(unittest.TestCase):
+    def setUp(self) -> None:
+        self.env = default_campus_envelope()
+        self.schedule = GridMepSchedule(100, 130, 70, 60)
+
+    def test_remaining_wait_can_disqualify_a_profitable_bridge(self) -> None:
+        schedule = GridMepSchedule(50, 208, 140, 64)
+        late = evaluate_energized_shell(self.env, schedule, BtmBridgeSpec(), REF_DATE)
+        self.assertEqual(late.gate_decision, "REFUSE_STRANDED")
+        self.assertEqual(late.to_dict()["net_savings_with_btm_usd"], 122_508_437.09)
+        self.assertIn("Remaining wait with bridge 28 wk exceeds the limit of 26.0 wk", late.gate_reason)
+        self.assertNotIn("No positive net savings", late.gate_reason)
+        on_time = evaluate_energized_shell(
+            self.env, replace(schedule, silicon_delivery_weeks=52), BtmBridgeSpec(), REF_DATE
+        )
+        self.assertEqual(on_time.stranded_weeks_with_btm, 26)
+        self.assertEqual(on_time.gate_decision, "CONDITIONAL_BTM_BRIDGE")
+
+    def test_savings_must_be_strictly_positive(self) -> None:
+        # 30 weeks avoided at $1 per accelerator-week. Match the grid tariff and set capex to zero.
+        schedule = replace(self.schedule, annual_financing_carry_rate=0.52, capex_usd_per_accelerator=100)
+        for savings in (-1, -0.001, 0, 0.001, 1):
+            with self.subTest(savings=savings):
+                btm = BtmBridgeSpec(True, 100, 65, 0, pre_delivery_obligation_usd=30 * 16384 - savings)
+                result = evaluate_energized_shell(self.env, schedule, btm, REF_DATE)
+                self.assertAlmostEqual(result.net_savings_with_btm_usd, savings)
+                self.assertAlmostEqual(result.to_dict()["net_savings_with_btm_usd"], savings)
+                if 0 < abs(savings) < 0.005:
+                    self.assertIn(f"{savings} USD", result.gate_reason)
+                self.assertEqual(result.stranded_weeks_with_btm, 0)
+                self.assertEqual(result.gate_decision, "CONDITIONAL_BTM_BRIDGE" if savings > 0 else "REFUSE_STRANDED")
+                self.assertEqual("No positive net savings" in result.gate_reason, savings <= 0)
+                self.assertNotIn("Remaining wait", result.gate_reason)
+
+    def test_all_failed_conditions_survive_combined_refusal(self) -> None:
+        result = evaluate_energized_shell(
+            default_campus_envelope(7), self.schedule, BtmBridgeSpec(True, 130, 115, 0), REF_DATE
+        )
+        self.assertEqual(result.electrical_readiness_verdict, "REFUSE_STRANDED")
+        self.assertEqual(result.gate_decision, "REFUSE_UNQUALIFIED_FABRIC")
+        for failure in ("accelerators (7)", "No compute overlap", "Remaining wait", "No positive net savings"):
+            self.assertIn(failure, result.gate_reason)
+
+    def test_grid_limit_is_inclusive_and_reports_optional_savings(self) -> None:
+        schedule = GridMepSchedule(100, 126, 70, 60)
+        result = evaluate_energized_shell(self.env, schedule, BtmBridgeSpec(True, 100, 115, 0), REF_DATE)
+        self.assertEqual(result.gate_decision, "PASS_GRID")
+        self.assertEqual(result.schedule["max_tolerable_stranded_weeks"], 26)
+        self.assertIn("40,140,800.00 USD", result.gate_reason)
+        self.assertIn("33,287,705.72 USD", result.gate_reason)
+        for grid in (126.04, math.nextafter(126, math.inf)):
+            with self.subTest(grid=grid):
+                late = evaluate_energized_shell(
+                    self.env, replace(schedule, utility_interconnection_weeks=grid), reference_date=REF_DATE
+                )
+                self.assertEqual(late.gate_decision, "REFUSE_STRANDED")
+                self.assertGreater(late.to_dict()["stranded_weeks_grid_only"], 26)
+                self.assertIn("No enabled bridge", late.gate_reason)
+                self.assertIn("26.04 wk" if grid == 126.04 else f"{grid - 100} wk", late.gate_reason)
+
+    def test_lpt_limits_grid_and_standby_duration(self) -> None:
+        schedule = GridMepSchedule(150, 100, 130, 60)
+        bridge = BtmBridgeSpec(True, 60, 200, 1_000_000, pre_delivery_standby_mw=1)
+        result = evaluate_energized_shell(self.env, schedule, bridge, REF_DATE)
+        self.assertEqual(result.grid_binding_constraint, "lpt_transformer")
+        self.assertEqual(result.grid_ready_weeks, 130)
+        self.assertEqual(result.btm_bridge_overlap_weeks, 0)
+        standby = (130 - 60) * 168 * 200
+        self.assertEqual(result.btm_pre_delivery_cost_usd, standby)
+        self.assertAlmostEqual(result.btm_bridge_cost_usd, 31.3786368 * 1_000_000 + standby)
+
+    def test_minimum_domain_holds_for_both_allocation_and_fabric(self) -> None:
+        for count, domain in ((1, 72), (4, 72), (7, 72), (8, 8), (16384, 7)):
+            with self.subTest(count=count, domain=domain):
+                env = replace(self.env, accelerators=count,
+                              scale_up_domain_size=replace(self.env.scale_up_domain_size, value=domain))
+                result = evaluate_energized_shell(env, GridMepSchedule(150, 140, 120, 64), reference_date=REF_DATE)
+                self.assertEqual(result.electrical_readiness_verdict, "PASS_GRID")
+                if min(count, domain) < 8:
+                    self.assertEqual(result.gate_decision, "REFUSE_UNQUALIFIED_FABRIC")
+                    self.assertIsNone(result.conditional_useful_accelerators_per_mw)
+                    self.assertIsNone(result.conditional_goodput_proxy)
+                    self.assertIn("accelerators" if count < 8 else "scale_up_domain_size", result.gate_reason)
+                else:
+                    self.assertEqual(result.gate_decision, "PASS_GRID")
+                    self.assertTrue(result.coherent_fabric_qualified)
+
+    def test_oversubscription_boundary_and_proxy_per_facility_mw(self) -> None:
+        env = replace(
+            self.env,
+            scale_out_oversubscription=replace(self.env.scale_out_oversubscription, value=4),
+            scale_out_bw_gbps=replace(self.env.scale_out_bw_gbps, value=200),
+        )
+        result = evaluate_energized_shell(env, self.schedule, reference_date=REF_DATE)
+        fraction = 0.90 / (1 + 0.12 * 3) - 0.1
+        self.assertAlmostEqual(result.conditional_goodput_proxy, fraction)
+        self.assertAlmostEqual(result.conditional_useful_accelerators_per_mw, 16384 * fraction / 31.3786368)
+        coefficients = result.assumptions_snapshot["capacity_proxy"]
+        self.assertEqual(coefficients["evidence_class"], "ASSUMPTION")
+        self.assertEqual(coefficients["as_of"], REF_DATE.isoformat())
+        self.assertTrue(coefficients["source"])
+        self.assertEqual(coefficients["reference_gbps"], 400)
+        self.assertEqual(coefficients["shortfall_divisor_gbps"], 2000)
+        ratio = math.nextafter(4, math.inf)
+        over = replace(env, scale_out_oversubscription=replace(env.scale_out_oversubscription, value=ratio))
+        bad = qualify_fabric_for_workload(over, reference_date=REF_DATE)
+        self.assertFalse(bad.qualified)
+        self.assertIn(f"scale_out_oversubscription ({ratio}:1)", bad.failures[0])
+
+    def test_grid_and_bridge_sources_stay_separate(self) -> None:
+        schedule = replace(self.schedule, source="signed utility tariff", evidence_class="EXTERNAL")
+        btm = BtmBridgeSpec(True, 60, 109, 950_000, pre_delivery_obligation_usd=4321,
+                            source="vendor guess", as_of="2026-03-31")
+        report = evaluate_energized_shell(self.env, schedule, btm, REF_DATE).to_dict()
+        grid = report["pricing"]
+        bridge = report["schedule"]["btm"]
+        for key in ("source", "as_of", "evidence_class"):
+            self.assertEqual(grid[key], getattr(schedule, key))
+            self.assertEqual(bridge[key], getattr(btm, key))
+        for key in ("btm_energy_usd_per_mwh", "bridge_capex_usd_per_mw", "pre_delivery_obligation_usd"):
+            self.assertNotIn(key, grid)
+            self.assertEqual(bridge[key], getattr(btm, key))
+        self.assertNotIn("grid_energy_usd_per_mwh", bridge)
+        for entry in LEAD_TIME_BENCHMARKS.values():
+            self.assertEqual(entry["evidence_class"], "ASSUMPTION")
+            self.assertIn("planning assumption", entry["source"])
+
+    def test_disabled_bridge_has_no_active_assumptions_in_a_historical_run(self) -> None:
+        ref = datetime.date(2025, 12, 1)
+
+        def historical(record):
+            return replace(record, **{
+                key: replace(value, as_of=ref.isoformat())
+                for key, value in vars(record).items() if isinstance(value, DatedMetric)
+            })
+
+        schedule = replace(self.schedule, as_of=ref.isoformat())
+        env, req = historical(self.env), historical(default_workload_requirements())
+        result = evaluate_energized_shell(env, schedule, BtmBridgeSpec(enabled=False), ref, req)
+        self.assertEqual(result.schedule["btm"], {"enabled": False})
+        self.assertIn("No enabled bridge", result.gate_reason)
+        with self.assertRaisesRegex(ValueError, "btm.as_of"):
+            evaluate_energized_shell(env, schedule, BtmBridgeSpec(), ref, req)
+
+    def test_digest_replays_effective_inputs_and_normalizes_equal_metrics(self) -> None:
+        def assess(overhead, schedule=self.schedule):
+            metric = replace(self.env.network_storage_overhead_fraction, value=overhead)
+            env = replace(self.env, network_storage_overhead_fraction=metric)
+            return evaluate_energized_shell(env, schedule, reference_date=REF_DATE)
+
+        result = assess(1)
+        self.assertEqual(result.input_digest, assess(1.0).input_digest)
+        self.assertNotEqual(result.input_digest, assess(0.14).input_digest)
+        self.assertNotEqual(result.input_digest, assess(1, replace(self.schedule, lpt_transformer_weeks=71)).input_digest)
+        report = json.loads(result.to_json())
+        inputs = {k: report[k] for k in ("reference_date", "assumptions_snapshot", "schedule", "pricing")}
+        encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        self.assertEqual(result.input_digest, hashlib.sha256(encoded).hexdigest())
+        for invalid in (14, math.nextafter(1, math.inf)):
+            with self.assertRaisesRegex(ValueError, "network_storage_overhead_fraction"):
+                assess(invalid)
 
 
 if __name__ == "__main__":

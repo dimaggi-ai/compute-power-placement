@@ -19,7 +19,7 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Dict, FrozenSet, Optional, Tuple, Union
 
 ALLOWED_EVIDENCE_CLASSES: FrozenSet[str] = frozenset(
@@ -39,28 +39,28 @@ LEAD_TIME_BENCHMARKS: Dict[str, Dict[str, Any]] = {
         "default": 208,
         "evidence_class": "ASSUMPTION",
         "as_of": "2026-06-01",
-        "source": "Public RTO/ISO transmission queue duration range (3.0 to 6.5 years).",
+        "source": "Illustrative planning assumption for utility interconnection.",
     },
     "lpt_transformer_weeks": {
         "range": [120, 168],
         "default": 140,
         "evidence_class": "ASSUMPTION",
         "as_of": "2026-06-01",
-        "source": "Public GOES / substation Large Power Transformer delivery range (120 to 160+ weeks).",
+        "source": "Illustrative planning assumption for large power transformer delivery.",
     },
     "mv_lv_switchgear_weeks": {
         "range": [40, 84],
         "default": 64,
         "evidence_class": "ASSUMPTION",
         "as_of": "2026-06-01",
-        "source": "Public medium- and low-voltage high-amperage switchgear factory lead-time range.",
+        "source": "Illustrative planning assumption for MV/LV switchgear delivery.",
     },
     "btm_microgrid_deployment_weeks": {
         "range": [52, 104],
         "default": 78,
         "evidence_class": "ASSUMPTION",
         "as_of": "2026-06-01",
-        "source": "Public behind-the-meter modular gas/BESS bridging deployment range.",
+        "source": "Illustrative planning assumption for BTM deployment.",
     },
 }
 
@@ -172,7 +172,10 @@ class DatedMetric:
     evidence_class: str = "ASSUMPTION"
 
     def to_dict(self) -> Dict[str, Any]:
-        val: Union[int, float] = self.value if type(self.value) is int else float(self.value)
+        # Canonicalize 1 and 1.0 without rounding large integer counts through float.
+        val = self.value
+        if isinstance(val, float) and val.is_integer():
+            val = int(val)
         return {
             "value": val,
             "source": self.source,
@@ -315,6 +318,23 @@ class BtmBridgeSpec:
         _strict_bool("btm.enabled", self.enabled)
 
 
+@dataclass(frozen=True)
+class _CapacityProxy:
+    """Illustrative coefficients shared by the calculation and its input snapshot."""
+
+    base_fraction: float = 0.90
+    oversubscription_penalty: float = 0.12
+    reference_gbps: float = 400.0
+    shortfall_divisor_gbps: float = 2000.0
+    lower_fraction: float = 0.25
+    upper_fraction: float = 0.95
+
+    def fraction(self, oversubscription: float, bandwidth_gbps: float) -> float:
+        scaled = self.base_fraction / (1.0 + self.oversubscription_penalty * (oversubscription - 1.0))
+        penalty = max(0.0, self.reference_gbps - bandwidth_gbps) / self.shortfall_divisor_gbps
+        return max(self.lower_fraction, min(self.upper_fraction, scaled - penalty))
+
+
 def validate_fabric_envelope(env: FabricEnvelope, reference_date: Optional[datetime.date] = None) -> None:
     """Fail-closed coherent-cluster fabric gate: refuses multi-site pooling & undated specs."""
     if not isinstance(env, FabricEnvelope):
@@ -346,10 +366,12 @@ def validate_fabric_envelope(env: FabricEnvelope, reference_date: Optional[datet
     _validate_dated_metric("checkpoint_bw_gbps", env.checkpoint_bw_gbps, ref=ref)
     _validate_dated_metric("it_kw_per_accelerator", env.it_kw_per_accelerator, ref=ref)
     pue = _validate_dated_metric("pue", env.pue, ref=ref)
-    _validate_dated_metric(
+    overhead = _validate_dated_metric(
         "network_storage_overhead_fraction", env.network_storage_overhead_fraction, ref=ref, allow_zero=True
     )
 
+    if overhead > 1.0:
+        raise ValueError("network_storage_overhead_fraction must be in [0, 1], e.g. 0.14 for 14%")
     if pue < 1.0:
         raise ValueError("pue must be >= 1.0")
     if oversub < 1.0:
@@ -430,6 +452,11 @@ def qualify_fabric_for_workload(
     validate_workload_requirements(req, reference_date=ref)
 
     failures = []
+    if env.accelerators < req.min_scale_up_domain_size.value:
+        failures.append(
+            f"accelerators ({env.accelerators}) < required minimum scale-up domain "
+            f"({req.min_scale_up_domain_size.value})"
+        )
     if env.scale_up_domain_size.value < req.min_scale_up_domain_size.value:
         failures.append(
             f"scale_up_domain_size ({env.scale_up_domain_size.value}) < required minimum "
@@ -437,23 +464,23 @@ def qualify_fabric_for_workload(
         )
     if float(env.scale_up_bw_gbps_unidir.value) < float(req.min_scale_up_bw_gbps_unidir.value):
         failures.append(
-            f"scale_up_bw_gbps_unidir ({float(env.scale_up_bw_gbps_unidir.value):g} Gbit/s) < required minimum "
-            f"({float(req.min_scale_up_bw_gbps_unidir.value):g} Gbit/s)"
+            f"scale_up_bw_gbps_unidir ({float(env.scale_up_bw_gbps_unidir.value)} Gbit/s) < required minimum "
+            f"({float(req.min_scale_up_bw_gbps_unidir.value)} Gbit/s)"
         )
     if float(env.scale_out_bw_gbps.value) < float(req.min_scale_out_bw_gbps.value):
         failures.append(
-            f"scale_out_bw_gbps ({float(env.scale_out_bw_gbps.value):g} Gbit/s) < required minimum "
-            f"({float(req.min_scale_out_bw_gbps.value):g} Gbit/s)"
+            f"scale_out_bw_gbps ({float(env.scale_out_bw_gbps.value)} Gbit/s) < required minimum "
+            f"({float(req.min_scale_out_bw_gbps.value)} Gbit/s)"
         )
     if float(env.scale_out_oversubscription.value) > float(req.max_scale_out_oversubscription.value):
         failures.append(
-            f"scale_out_oversubscription ({float(env.scale_out_oversubscription.value):g}:1) > allowed maximum "
-            f"({float(req.max_scale_out_oversubscription.value):g}:1)"
+            f"scale_out_oversubscription ({float(env.scale_out_oversubscription.value)}:1) > allowed maximum "
+            f"({float(req.max_scale_out_oversubscription.value)}:1)"
         )
     if float(env.checkpoint_bw_gbps.value) < float(req.min_checkpoint_bw_gbps.value):
         failures.append(
-            f"checkpoint_bw_gbps ({float(env.checkpoint_bw_gbps.value):g} Gbit/s) < required minimum "
-            f"({float(req.min_checkpoint_bw_gbps.value):g} Gbit/s)"
+            f"checkpoint_bw_gbps ({float(env.checkpoint_bw_gbps.value)} Gbit/s) < required minimum "
+            f"({float(req.min_checkpoint_bw_gbps.value)} Gbit/s)"
         )
 
     return FabricQualificationResult(
@@ -467,6 +494,17 @@ def qualify_fabric_for_workload(
 def _canonical_input_digest(payload: Dict[str, Any]) -> str:
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _savings_usd(value: float) -> float:
+    """Preserve the sign of sub-cent savings because zero is the decision boundary."""
+    return round(value, 2) or value
+
+
+def _savings_text(value: float) -> str:
+    if value and not round(value, 2):
+        return f"{value:.6g} USD"
+    return f"{value:,.2f} USD"
 
 
 @dataclass(frozen=True)
@@ -560,31 +598,23 @@ class EnergizedShellAssessment:
                 else None
             ),
             "capacity_metric_units": self.capacity_metric_units,
-            "grid_ready_weeks": round(self.grid_ready_weeks, 1),
+            "grid_ready_weeks": self.grid_ready_weeks,
             "grid_binding_constraint": self.grid_binding_constraint,
-            "stranded_weeks_grid_only": round(self.stranded_weeks_grid_only, 1),
+            "stranded_weeks_grid_only": self.stranded_weeks_grid_only,
             "stranded_silicon_cost_usd_grid_only": round(self.stranded_silicon_cost_usd_grid_only, 2),
-            "btm_ready_weeks": round(self.btm_ready_weeks, 1) if self.btm_ready_weeks is not None else None,
-            "btm_bridge_overlap_weeks": (
-                round(self.btm_bridge_overlap_weeks, 1)
-                if self.btm_bridge_overlap_weeks is not None
-                else None
-            ),
+            "btm_ready_weeks": self.btm_ready_weeks,
+            "btm_bridge_overlap_weeks": self.btm_bridge_overlap_weeks,
             "btm_pre_delivery_cost_usd": (
                 round(self.btm_pre_delivery_cost_usd, 2)
                 if self.btm_pre_delivery_cost_usd is not None
                 else None
             ),
-            "stranded_weeks_with_btm": (
-                round(self.stranded_weeks_with_btm, 1)
-                if self.stranded_weeks_with_btm is not None
-                else None
-            ),
+            "stranded_weeks_with_btm": self.stranded_weeks_with_btm,
             "btm_bridge_cost_usd": (
                 round(self.btm_bridge_cost_usd, 2) if self.btm_bridge_cost_usd is not None else None
             ),
             "net_savings_with_btm_usd": (
-                round(self.net_savings_with_btm_usd, 2)
+                _savings_usd(self.net_savings_with_btm_usd)
                 if self.net_savings_with_btm_usd is not None
                 else None
             ),
@@ -598,6 +628,15 @@ class EnergizedShellAssessment:
 
     def to_json(self, indent: Optional[int] = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+
+
+def _wait_text(weeks: float, limit: float) -> str:
+    """Suppress subtraction noise, unless that would obscure a threshold crossing."""
+    text = f"{weeks:.12g}"
+    shown = float(text)
+    if not math.isfinite(shown) or (shown > limit) != (weeks > limit) or (shown < limit) != (weeks < limit):
+        return str(weeks)
+    return text
 
 
 def evaluate_energized_shell(
@@ -638,6 +677,9 @@ def evaluate_energized_shell(
         if not isinstance(btm, BtmBridgeSpec):
             raise ValueError(f"btm must be a BtmBridgeSpec or None, got {btm!r}")
         btm_enabled = _strict_bool("btm.enabled", btm.enabled)
+        btm_meta = {"enabled": btm_enabled}
+
+    if btm is not None and btm_enabled:
         dep_wk = _finite_pos("btm.deployment_weeks", btm.deployment_weeks)
         btm_mwh = _finite_pos("btm.btm_energy_usd_per_mwh", btm.btm_energy_usd_per_mwh)
         btm_capex_mw = _finite_pos("btm.bridge_capex_usd_per_mw", btm.bridge_capex_usd_per_mw, allow_zero=True)
@@ -652,6 +694,9 @@ def evaluate_energized_shell(
             "enabled": btm_enabled,
             "deployment_weeks": dep_wk,
             "pre_delivery_standby_mw": pre_standby_mw,
+            "btm_energy_usd_per_mwh": btm_mwh,
+            "bridge_capex_usd_per_mw": btm_capex_mw,
+            "pre_delivery_obligation_usd": pre_obligation_usd,
             "as_of": btm_as_of,
             "source": btm_source,
             "evidence_class": btm_ev_class,
@@ -663,12 +708,11 @@ def evaluate_energized_shell(
     # Conditional instantaneous accelerator-equivalent proxy: withheld unless single fabric qualifies
     conditional_goodput: Optional[float] = None
     conditional_useful_per_mw: Optional[float] = None
+    proxy = _CapacityProxy()
     if fabric_qual.qualified:
-        oversub = float(env.scale_out_oversubscription.value)
-        bw_pen = max(0.0, (400.0 - float(env.scale_out_bw_gbps.value)) / 2000.0)
         conditional_goodput = _require_positive_serialized(
             "conditional_goodput_proxy",
-            max(0.25, min(0.95, (0.90 / (1.0 + 0.12 * (oversub - 1.0))) - bw_pen)),
+            proxy.fraction(float(env.scale_out_oversubscription.value), float(env.scale_out_bw_gbps.value)),
             ndigits=4,
         )
         conditional_useful_per_mw = _require_positive_serialized(
@@ -719,7 +763,7 @@ def evaluate_energized_shell(
             "stranded_weeks_with_btm", max(0.0, effective_ready_with_btm - si_wk)
         )
 
-        # Full IT load is charged ONLY during the overlap after both silicon AND BTM are ready, until grid arrives
+        # Charge the facility power premium only while silicon and BTM are ready before the grid.
         bridge_overlap_weeks = _require_finite_nonneg(
             "btm_bridge_overlap_weeks", max(0.0, grid_ready - max(si_wk, btm_ready))
         )
@@ -766,45 +810,58 @@ def evaluate_energized_shell(
         net_savings = _require_finite("net_savings_with_btm_usd", avoided_stranded_cost - btm_cost)
 
     # Standalone electrical-readiness verdict (kept distinct from coherent fabric qualification)
+    grid_wait = _wait_text(stranded_grid, max_strand)
     if stranded_grid <= max_strand:
         electrical_verdict = "PASS_GRID"
         electrical_reason = (
-            f"Grid-only energized-shell delay ({stranded_grid:.1f} wk) is within limit ({max_strand:.1f} wk)."
+            f"Grid wait {grid_wait} wk is within the limit of {max_strand} wk "
+            f"with a carrying cost of {stranded_cost_grid:,.2f} USD."
         )
-    elif (
-        btm_ready is not None
-        and bridge_overlap_weeks is not None
-        and stranded_btm is not None
-        and net_savings is not None
-        and bridge_overlap_weeks > 0.0
-        and stranded_btm <= max_strand
-        and net_savings > 0.0
-    ):
-        electrical_verdict = "CONDITIONAL_BTM_BRIDGE"
-        electrical_reason = (
-            f"Grid-only strands silicon for {stranded_grid:.1f} wk ({grid_binding}); "
-            f"BTM microgrid bridge covers {bridge_overlap_weeks:.1f} wk of compute overlap, "
-            f"cutting stranding to {stranded_btm:.1f} wk with positive net savings."
-        )
+        if net_savings is not None and net_savings > 0.0:
+            electrical_reason += f" The optional bridge would save {_savings_text(net_savings)}."
     else:
-        electrical_verdict = "REFUSE_STRANDED"
-        electrical_reason = (
-            f"Refused: binding electrical bottleneck '{grid_binding}' strands {env.accelerators} accelerators "
-            f"for {stranded_grid:.1f} wk (limit {max_strand:.1f} wk) without an economically viable bridge."
-        )
+        electrical_reason = f"Grid wait {grid_wait} wk ({grid_binding}) exceeds the limit of {max_strand} wk. "
+        # Drive both the gate and its explanation from the same list of failed conditions.
+        blockers = []
+        if not btm_enabled:
+            blockers.append("No enabled bridge.")
+        else:
+            assert bridge_overlap_weeks is not None and stranded_btm is not None and net_savings is not None
+            bridge_wait = _wait_text(stranded_btm, max_strand)
+            if bridge_overlap_weeks <= 0.0:
+                blockers.append("No compute overlap before grid readiness.")
+            if stranded_btm > max_strand:
+                blockers.append(f"Remaining wait with bridge {bridge_wait} wk exceeds the limit of {max_strand} wk.")
+            if net_savings <= 0.0:
+                blockers.append(f"No positive net savings ({_savings_text(net_savings)}).")
+        if blockers:
+            electrical_verdict = "REFUSE_STRANDED"
+            electrical_reason += " ".join(blockers)
+        else:
+            electrical_verdict = "CONDITIONAL_BTM_BRIDGE"
+            electrical_reason += (
+                f"BTM covers {bridge_overlap_weeks} wk, reducing the wait to {bridge_wait} wk "
+                f"and saving {_savings_text(net_savings)}."
+            )
 
     if not fabric_qual.qualified:
         gate_decision = "REFUSE_UNQUALIFIED_FABRIC"
         joined_failures = "; ".join(fabric_qual.failures)
         gate_reason = (
             f"Refused: single-site fabric does not meet workload '{fabric_qual.workload_id}' minima "
-            f"({joined_failures}). Electrical readiness alone: {electrical_verdict}."
+            f"({joined_failures}). Electrical readiness alone: {electrical_verdict}. {electrical_reason}"
         )
     else:
         gate_decision = electrical_verdict
         gate_reason = electrical_reason
 
     assumptions_snapshot: Dict[str, Any] = {
+        "capacity_proxy": {
+            "source": "Scenario assumptions for the instantaneous capacity proxy",
+            "as_of": ref.isoformat(),
+            "evidence_class": "ASSUMPTION",
+            **asdict(proxy),
+        },
         "fabric_envelope": {
             "fabric_id": env.fabric_id,
             "single_coherent_site": env.single_coherent_site,
@@ -844,9 +901,6 @@ def evaluate_energized_shell(
         "grid_energy_usd_per_mwh": grid_mwh,
         "annual_financing_carry_rate": carry_rate,
         "capex_usd_per_accelerator": capex_acc,
-        "btm_energy_usd_per_mwh": btm_mwh,
-        "bridge_capex_usd_per_mw": btm_capex_mw,
-        "pre_delivery_obligation_usd": pre_obligation_usd,
         "as_of": sched_as_of,
         "source": sched_source,
         "evidence_class": sched_ev_class,
