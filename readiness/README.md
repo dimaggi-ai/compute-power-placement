@@ -11,6 +11,8 @@ python3 -m readiness.cli demo
 python3 -m unittest discover -s readiness -p 'test_*.py' -v
 ```
 
+The repository-wide `make test` also runs the readiness suite.
+
 ## How to read a decision
 
 All results are **`SIMULATED`**. This offline model checks a delivery plan. It cannot verify
@@ -20,8 +22,12 @@ commissioning, measure application throughput or authorize a purchase.
    delivery and switchgear delivery. The grid wait starts at silicon delivery and bottoms out
    at zero. The weekly cost of waiting is
    `accelerators × capex per accelerator × annual financing carry rate / 52` in USD.
+   Enter `annual_financing_carry_rate` as a positive fraction. Use `0.14` for 14%.
+   The model takes `14` literally as 1,400% and applies no automatic conversion.
 2. **`PASS_GRID`** takes precedence when the wait is within the limit (default **26 weeks**,
    inclusive). A cheaper behind-the-meter (BTM) option still appears as a potential saving.
+   Both grid and bridge waits use the decimal week values in the report. Week 40.4 to
+   week 66.4 is exactly 26 weeks. No tolerance is added to the limit.
 3. Beyond that limit, **`CONDITIONAL_BTM_BRIDGE`** requires an enabled bridge, positive
    compute overlap before grid readiness, a remaining wait within the limit and strictly
    positive net savings. **`REFUSE_STRANDED`** lists the failed conditions. For example,
@@ -41,7 +47,8 @@ from the avoided weeks of carry to obtain net savings.
 
 - Charge bridge capex per **facility MW**, including when there is no overlap.
 - Charge the positive BTM energy premium over the grid rate per MWh for the full facility
-  load during `max(0, grid_ready - max(silicon_delivery, bridge_ready))` weeks.
+  load during `max(0, grid_ready - max(silicon_delivery, bridge_ready))` weeks. These
+  are also the weeks of avoided carry. A lower BTM rate gives zero premium and no credit.
 - Charge any standby MW at the BTM rate from bridge readiness until the earlier of grid
   readiness and silicon delivery, with a minimum duration of zero. Add any fixed pre-delivery
   obligation. Both standby draw and the obligation default to zero. Each week has 168 hours.
@@ -68,14 +75,35 @@ conditional_useful_accelerators_per_mw = accelerators × clamp(fraction, 0.25, 0
 - Active inputs carry a source, a canonical `YYYY-MM-DD` date no later than `reference_date`
   and one of `EXTERNAL`, `ASSUMPTION`, `SIMULATED` or `EMULATED-MEASURED`. Labels are
   supplied by the caller. Proxy coefficients are scenario assumptions as of the reference date.
-- **Report migration** — read grid and financing inputs from `pricing`. The three bridge
-  prices (`btm_energy_usd_per_mwh`, `bridge_capex_usd_per_mw`, `pre_delivery_obligation_usd`)
-  now live in `schedule.btm` with the bridge source, date and evidence class. An omitted
-  bridge is null. A disabled one contributes only `{"enabled": false}`.
+
+### Reading and replaying a report
+
+The three numeric `pricing` keys are unchanged. Replace reads of the shared
+`pricing.source`, `pricing.as_of` and `pricing.evidence_class` with the corresponding
+fields under `pricing.provenance[price_name]`. To replay a report, pass the numeric
+keys and their evidence to `GridMepSchedule` using the following names.
+
+| Price name | Source | Date | Evidence class |
+| --- | --- | --- | --- |
+| `grid_energy_usd_per_mwh` | `source` | `as_of` | `evidence_class` |
+| `annual_financing_carry_rate` | `financing_source` | `financing_as_of` | `financing_evidence_class` |
+| `capex_usd_per_accelerator` | `capex_source` | `capex_as_of` | `capex_evidence_class` |
+
+The grid tariff shares its evidence with the grid schedule. An `EXTERNAL` tariff leaves
+the default 14% carry rate and USD 35,000 per accelerator as separate `ASSUMPTION`
+inputs dated 2026-06-01. For earlier reference dates, supply historical evidence for
+both inputs as well as the grid schedule.
+
+- The three bridge prices (`btm_energy_usd_per_mwh`, `bridge_capex_usd_per_mw`,
+  `pre_delivery_obligation_usd`) live in `schedule.btm` with the bridge source, date and
+  evidence class. An omitted bridge is null. A disabled one contributes only `{"enabled": false}`.
 - Recompute `input_digest` as SHA-256 of UTF-8 Python `json.dumps` with sorted keys,
   `separators=(",", ":")` and `allow_nan=False` over `reference_date`, `schedule`, `pricing`
   and `assumptions_snapshot` (including `capacity_proxy`). Equal metric values like 1 and
-  1.0 use the same representation. These snapshot changes affect previous digests.
+  1.0 use the same representation. The new per-price provenance changes `input_digest`
+  even when the costs are unchanged. Recompute it from the matching report version.
+- `to_dict()` returns independent copies of the input snapshots. Editing the export
+  leaves the original assessment unchanged and does not update the exported digest.
 - Decisions use unrounded values. JSON retains week precision and normally displays USD
   to cents. Nonzero net savings that round to zero retain their sign and precision.
   Invalid dates, non-finite numbers, arithmetic overflow and positive power or

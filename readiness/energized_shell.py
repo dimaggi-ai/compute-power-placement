@@ -19,7 +19,9 @@ import hashlib
 import json
 import math
 import re
+from copy import deepcopy
 from dataclasses import asdict, dataclass
+from decimal import Context, Decimal
 from typing import Any, Dict, FrozenSet, Optional, Tuple, Union
 
 ALLOWED_EVIDENCE_CLASSES: FrozenSet[str] = frozenset(
@@ -164,6 +166,16 @@ def _check_non_empty_str(label: str, value: Any) -> str:
     return value
 
 
+def _provenance(
+    label: str, source: str, as_of: str, evidence_class: str, ref: datetime.date
+) -> Dict[str, str]:
+    return {
+        "source": _check_non_empty_str(f"{label}.source", source),
+        "as_of": _check_date(label, as_of, ref=ref),
+        "evidence_class": _check_evidence_class(label, evidence_class),
+    }
+
+
 @dataclass(frozen=True)
 class DatedMetric:
     value: Union[int, float]
@@ -298,6 +310,12 @@ class GridMepSchedule:
     as_of: str = "2026-06-01"
     source: str = "Grid/MEP lead-time and energy-pricing planning assumption"
     evidence_class: str = "ASSUMPTION"
+    financing_source: str = "Annual financing carry rate planning assumption"
+    financing_as_of: str = "2026-06-01"
+    financing_evidence_class: str = "ASSUMPTION"
+    capex_source: str = "Accelerator purchase cost planning assumption"
+    capex_as_of: str = "2026-06-01"
+    capex_evidence_class: str = "ASSUMPTION"
 
 
 @dataclass(frozen=True)
@@ -621,13 +639,23 @@ class EnergizedShellAssessment:
             "electrical_readiness_verdict": self.electrical_readiness_verdict,
             "gate_decision": self.gate_decision,
             "gate_reason": self.gate_reason,
-            "schedule": self.schedule,
-            "pricing": self.pricing,
-            "assumptions_snapshot": self.assumptions_snapshot,
+            "schedule": deepcopy(self.schedule),
+            "pricing": deepcopy(self.pricing),
+            "assumptions_snapshot": deepcopy(self.assumptions_snapshot),
         }
 
     def to_json(self, indent: Optional[int] = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+
+
+def _elapsed_weeks(later: float, earlier: float) -> float:
+    """Subtract the reported decimal dates before converting the duration to float."""
+    if later <= earlier:
+        return 0.0
+    # Isolate the subtraction from caller precision. Finite binary64 strings can
+    # span 309 integer and 324 fractional places, even for widely spaced dates.
+    context = Context(prec=309 + 324)
+    return float(context.subtract(Decimal(str(later)), Decimal(str(earlier))))
 
 
 def _wait_text(weeks: float, limit: float) -> str:
@@ -661,9 +689,13 @@ def evaluate_energized_shell(
     carry_rate = _finite_pos("annual_financing_carry_rate", schedule.annual_financing_carry_rate)
     capex_acc = _finite_pos("capex_usd_per_accelerator", schedule.capex_usd_per_accelerator)
     max_strand = _finite_pos("max_tolerable_stranded_weeks", schedule.max_tolerable_stranded_weeks, allow_zero=True)
-    sched_as_of = _check_date("schedule", schedule.as_of, ref=ref)
-    sched_source = _check_non_empty_str("schedule.source", schedule.source)
-    sched_ev_class = _check_evidence_class("schedule", schedule.evidence_class)
+    grid_provenance = _provenance("schedule", schedule.source, schedule.as_of, schedule.evidence_class, ref)
+    financing_provenance = _provenance(
+        "financing", schedule.financing_source, schedule.financing_as_of, schedule.financing_evidence_class, ref
+    )
+    capex_provenance = _provenance(
+        "capex", schedule.capex_source, schedule.capex_as_of, schedule.capex_evidence_class, ref
+    )
 
     btm_enabled = False
     dep_wk: Optional[float] = None
@@ -687,9 +719,6 @@ def evaluate_energized_shell(
         pre_obligation_usd = _finite_pos(
             "btm.pre_delivery_obligation_usd", btm.pre_delivery_obligation_usd, allow_zero=True
         )
-        btm_as_of = _check_date("btm", btm.as_of, ref=ref)
-        btm_source = _check_non_empty_str("btm.source", btm.source)
-        btm_ev_class = _check_evidence_class("btm", btm.evidence_class)
         btm_meta = {
             "enabled": btm_enabled,
             "deployment_weeks": dep_wk,
@@ -697,9 +726,7 @@ def evaluate_energized_shell(
             "btm_energy_usd_per_mwh": btm_mwh,
             "bridge_capex_usd_per_mw": btm_capex_mw,
             "pre_delivery_obligation_usd": pre_obligation_usd,
-            "as_of": btm_as_of,
-            "source": btm_source,
-            "evidence_class": btm_ev_class,
+            **_provenance("btm", btm.source, btm.as_of, btm.evidence_class, ref),
         }
 
     # Power conversion: IT load includes accelerators + network/storage overhead; facility MW multiplies by PUE
@@ -729,7 +756,7 @@ def evaluate_energized_shell(
     }
     grid_binding = max(grid_components, key=lambda k: grid_components[k])
     grid_ready = _require_finite_nonneg("grid_ready_weeks", grid_components[grid_binding])
-    stranded_grid = _require_finite_nonneg("stranded_weeks_grid_only", max(0.0, grid_ready - si_wk))
+    stranded_grid = _require_finite_nonneg("stranded_weeks_grid_only", _elapsed_weeks(grid_ready, si_wk))
 
     total_silicon_capex = _require_finite_nonneg(
         "total_silicon_capex_usd", float(env.accelerators) * capex_acc
@@ -760,12 +787,12 @@ def evaluate_energized_shell(
             "effective_ready_with_btm", min(grid_ready, btm_ready)
         )
         stranded_btm = _require_finite_nonneg(
-            "stranded_weeks_with_btm", max(0.0, effective_ready_with_btm - si_wk)
+            "stranded_weeks_with_btm", _elapsed_weeks(effective_ready_with_btm, si_wk)
         )
 
         # Charge the facility power premium only while silicon and BTM are ready before the grid.
         bridge_overlap_weeks = _require_finite_nonneg(
-            "btm_bridge_overlap_weeks", max(0.0, grid_ready - max(si_wk, btm_ready))
+            "btm_bridge_overlap_weeks", _elapsed_weeks(grid_ready, max(si_wk, btm_ready))
         )
         bridge_overlap_hours = _require_finite_nonneg(
             "btm_bridge_overlap_hours", bridge_overlap_weeks * 168.0
@@ -782,7 +809,7 @@ def evaluate_energized_shell(
 
         # Optional pre-delivery standby draw or fixed take-or-pay obligation charged separately before silicon arrives
         pre_delivery_weeks = _require_finite_nonneg(
-            "btm_pre_delivery_weeks", max(0.0, min(si_wk, grid_ready) - btm_ready)
+            "btm_pre_delivery_weeks", _elapsed_weeks(min(si_wk, grid_ready), btm_ready)
         )
         pre_delivery_hours = _require_finite_nonneg(
             "btm_pre_delivery_hours", pre_delivery_weeks * 168.0
@@ -801,11 +828,10 @@ def evaluate_energized_shell(
         btm_cost = _require_finite_nonneg(
             "btm_bridge_cost_usd", btm_capex_cost + energy_premium + btm_pre_delivery_cost
         )
-        avoided_stranded_weeks = _require_finite_nonneg(
-            "avoided_stranded_weeks", stranded_grid - stranded_btm
-        )
+        # Exactly the weeks of compute overlap are saved. Subtracting two
+        # already converted waits can lose a short but positive interval.
         avoided_stranded_cost = _require_finite_nonneg(
-            "avoided_stranded_cost_usd", avoided_stranded_weeks * weekly_carry_usd
+            "avoided_stranded_cost_usd", bridge_overlap_weeks * weekly_carry_usd
         )
         net_savings = _require_finite("net_savings_with_btm_usd", avoided_stranded_cost - btm_cost)
 
@@ -892,18 +918,18 @@ def evaluate_energized_shell(
         "lpt_transformer_weeks": lpt_wk,
         "mv_lv_switchgear_weeks": swg_wk,
         "max_tolerable_stranded_weeks": max_strand,
-        "as_of": sched_as_of,
-        "source": sched_source,
-        "evidence_class": sched_ev_class,
+        **grid_provenance,
         "btm": btm_meta,
     }
     pricing_snapshot: Dict[str, Any] = {
         "grid_energy_usd_per_mwh": grid_mwh,
         "annual_financing_carry_rate": carry_rate,
         "capex_usd_per_accelerator": capex_acc,
-        "as_of": sched_as_of,
-        "source": sched_source,
-        "evidence_class": sched_ev_class,
+        "provenance": {
+            "grid_energy_usd_per_mwh": grid_provenance,
+            "annual_financing_carry_rate": financing_provenance,
+            "capex_usd_per_accelerator": capex_provenance,
+        },
     }
 
     input_digest = _canonical_input_digest(

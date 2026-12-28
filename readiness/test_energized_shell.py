@@ -10,6 +10,7 @@ import json
 import math
 import unittest
 from dataclasses import replace
+from decimal import localcontext
 
 from readiness.cli import default_campus_envelope, main as cli_main
 from readiness.energized_shell import (
@@ -677,6 +678,35 @@ class TestReadinessBoundaries(unittest.TestCase):
         for failure in ("accelerators (7)", "No compute overlap", "Remaining wait", "No positive net savings"):
             self.assertIn(failure, result.gate_reason)
 
+    def test_cheaper_bridge_energy_cannot_create_a_credit_at_break_even(self) -> None:
+        # A tenth of a week at $1 per accelerator-week exactly meets the obligation.
+        schedule = replace(
+            self.schedule, utility_interconnection_weeks=130.1, max_tolerable_stranded_weeks=30,
+            annual_financing_carry_rate=0.52, capex_usd_per_accelerator=100,
+        )
+        obligation = self.env.accelerators / 10
+        for price in (65, 40):
+            with self.subTest(price=price):
+                bridge = BtmBridgeSpec(True, 130, price, 0, pre_delivery_obligation_usd=obligation)
+                result = evaluate_energized_shell(self.env, schedule, bridge, REF_DATE)
+                self.assertEqual(result.btm_bridge_overlap_weeks, 0.1)
+                self.assertEqual(result.btm_bridge_cost_usd, obligation)
+                self.assertEqual(result.net_savings_with_btm_usd, 0)
+                self.assertEqual(result.gate_decision, "REFUSE_STRANDED")
+
+    def test_carry_rate_is_a_positive_fraction_without_percent_conversion(self) -> None:
+        # One year of waiting on $100 per accelerator.
+        def assess(rate):
+            schedule = GridMepSchedule(100, 152, 70, 60, annual_financing_carry_rate=rate,
+                                       capex_usd_per_accelerator=100)
+            return evaluate_energized_shell(self.env, schedule, reference_date=REF_DATE)
+
+        for invalid in (-0.01, 0):
+            with self.assertRaisesRegex(ValueError, "annual_financing_carry_rate"):
+                assess(invalid)
+        for rate, cost in ((0.14, 14), (1, 100), (14, 1400)):
+            self.assertAlmostEqual(assess(rate).stranded_silicon_cost_usd_grid_only, cost * self.env.accelerators)
+
     def test_grid_limit_is_inclusive_and_reports_optional_savings(self) -> None:
         schedule = GridMepSchedule(100, 126, 70, 60)
         result = evaluate_energized_shell(self.env, schedule, BtmBridgeSpec(True, 100, 115, 0), REF_DATE)
@@ -692,7 +722,36 @@ class TestReadinessBoundaries(unittest.TestCase):
                 self.assertEqual(late.gate_decision, "REFUSE_STRANDED")
                 self.assertGreater(late.to_dict()["stranded_weeks_grid_only"], 26)
                 self.assertIn("No enabled bridge", late.gate_reason)
-                self.assertIn("26.04 wk" if grid == 126.04 else f"{grid - 100} wk", late.gate_reason)
+                self.assertIn("26.04 wk" if grid == 126.04 else "26.00000000000001 wk", late.gate_reason)
+
+    def test_decimal_waits_at_the_inclusive_limit_for_grid_and_bridge(self) -> None:
+        # Form each date independently to avoid adding a float error to the inputs.
+        for tenths in range(400, 1600):
+            delivery, ready = tenths / 10, (tenths + 260) / 10
+            with self.subTest(delivery=delivery, ready=ready):
+                schedule = GridMepSchedule(delivery, ready, 60, 40)
+                grid = evaluate_energized_shell(self.env, schedule, reference_date=REF_DATE)
+                self.assertEqual(grid.stranded_weeks_grid_only, 26)
+                self.assertEqual(grid.gate_decision, "PASS_GRID")
+                bridge = evaluate_energized_shell(
+                    self.env, replace(schedule, utility_interconnection_weeks=300),
+                    BtmBridgeSpec(deployment_weeks=ready), REF_DATE,
+                )
+                self.assertEqual(bridge.stranded_weeks_with_btm, 26)
+                self.assertEqual(bridge.gate_decision, "CONDITIONAL_BTM_BRIDGE")
+
+    def test_first_float_above_limit_still_refused_with_low_caller_precision(self) -> None:
+        ready = math.nextafter(126, math.inf)
+        with localcontext(prec=2):
+            grid = evaluate_energized_shell(
+                self.env, replace(self.schedule, utility_interconnection_weeks=ready), reference_date=REF_DATE
+            )
+            bridge = evaluate_energized_shell(self.env, self.schedule, BtmBridgeSpec(True, ready, 65, 0), REF_DATE)
+        for result in (grid, bridge):
+            self.assertEqual(result.gate_decision, "REFUSE_STRANDED")
+            self.assertIn("26.00000000000001 wk", result.gate_reason)
+        self.assertGreater(bridge.net_savings_with_btm_usd, 0)
+        self.assertIn("Remaining wait with bridge", bridge.gate_reason)
 
     def test_lpt_limits_grid_and_standby_duration(self) -> None:
         schedule = GridMepSchedule(150, 100, 130, 60)
@@ -706,7 +765,7 @@ class TestReadinessBoundaries(unittest.TestCase):
         self.assertAlmostEqual(result.btm_bridge_cost_usd, 31.3786368 * 1_000_000 + standby)
 
     def test_minimum_domain_holds_for_both_allocation_and_fabric(self) -> None:
-        for count, domain in ((1, 72), (4, 72), (7, 72), (8, 8), (16384, 7)):
+        for count, domain in ((1, 72), (4, 72), (7, 72), (8, 8), (16384, 7), (32768, 32768)):
             with self.subTest(count=count, domain=domain):
                 env = replace(self.env, accelerators=count,
                               scale_up_domain_size=replace(self.env.scale_up_domain_size, value=domain))
@@ -743,16 +802,23 @@ class TestReadinessBoundaries(unittest.TestCase):
         self.assertFalse(bad.qualified)
         self.assertIn(f"scale_out_oversubscription ({ratio}:1)", bad.failures[0])
 
-    def test_grid_and_bridge_sources_stay_separate(self) -> None:
-        schedule = replace(self.schedule, source="signed utility tariff", evidence_class="EXTERNAL")
+    def test_tariff_financing_capex_and_bridge_sources_stay_separate(self) -> None:
+        schedule = replace(self.schedule, source="signed utility tariff", as_of="2026-02-02", evidence_class="EXTERNAL")
         btm = BtmBridgeSpec(True, 60, 109, 950_000, pre_delivery_obligation_usd=4321,
                             source="vendor guess", as_of="2026-03-31")
         report = evaluate_energized_shell(self.env, schedule, btm, REF_DATE).to_dict()
         grid = report["pricing"]
+        provenance = grid["provenance"]
         bridge = report["schedule"]["btm"]
         for key in ("source", "as_of", "evidence_class"):
-            self.assertEqual(grid[key], getattr(schedule, key))
+            self.assertNotIn(key, grid)
+            self.assertEqual(provenance["grid_energy_usd_per_mwh"][key], getattr(schedule, key))
             self.assertEqual(bridge[key], getattr(btm, key))
+        for key, expected in (("annual_financing_carry_rate", 0.14), ("capex_usd_per_accelerator", 35_000)):
+            self.assertEqual(grid[key], expected)
+            self.assertEqual(provenance[key]["evidence_class"], "ASSUMPTION")
+            self.assertEqual(provenance[key]["as_of"], "2026-06-01")
+            self.assertNotEqual(provenance[key]["source"], schedule.source)
         for key in ("btm_energy_usd_per_mwh", "bridge_capex_usd_per_mw", "pre_delivery_obligation_usd"):
             self.assertNotIn(key, grid)
             self.assertEqual(bridge[key], getattr(btm, key))
@@ -760,6 +826,66 @@ class TestReadinessBoundaries(unittest.TestCase):
         for entry in LEAD_TIME_BENCHMARKS.values():
             self.assertEqual(entry["evidence_class"], "ASSUMPTION")
             self.assertIn("planning assumption", entry["source"])
+
+    def test_price_evidence_is_validated_and_bound_to_the_digest(self) -> None:
+        def assess(schedule):
+            return evaluate_energized_shell(self.env, schedule, BtmBridgeSpec(), REF_DATE)
+
+        base = assess(self.schedule)
+        for prefix, price in (
+            ("", "grid_energy_usd_per_mwh"),
+            ("financing_", "annual_financing_carry_rate"),
+            ("capex_", "capex_usd_per_accelerator"),
+        ):
+            for field, valid, invalid in (
+                ("source", "synthetic quote", " "),
+                ("as_of", "2026-03-01", "2026-W23-1"),
+                ("as_of", "2026-12-26", "2026-12-27"),
+                ("evidence_class", "EXTERNAL", "unknown"),
+            ):
+                name = prefix + field
+                with self.subTest(name=name, invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        assess(replace(self.schedule, **{name: invalid}))
+                    result = assess(replace(self.schedule, **{name: valid}))
+                    self.assertEqual(result.pricing["provenance"][price][field], valid)
+                    self.assertNotEqual(result.input_digest, base.input_digest)
+                    self.assertEqual(result.net_savings_with_btm_usd, base.net_savings_with_btm_usd)
+                    self.assertEqual(
+                        result.stranded_silicon_cost_usd_grid_only, base.stranded_silicon_cost_usd_grid_only
+                    )
+                    self.assertEqual(result.gate_decision, base.gate_decision)
+
+    def test_price_inputs_replay_from_report(self) -> None:
+        schedule = replace(
+            self.schedule, financing_source="financing plan", financing_as_of="2026-05-01",
+            financing_evidence_class="SIMULATED", capex_source="equipment quote",
+            capex_as_of="2026-04-01", capex_evidence_class="EXTERNAL",
+        )
+        result = evaluate_energized_shell(self.env, schedule, reference_date=REF_DATE)
+        report = json.loads(result.to_json())
+        inputs = report["schedule"]
+        self.assertIsNone(inputs.pop("btm"))
+        prices = report["pricing"]
+        provenance = prices.pop("provenance")
+        inputs.update(prices)
+        for prefix, price in (("financing", "annual_financing_carry_rate"), ("capex", "capex_usd_per_accelerator")):
+            inputs.update({f"{prefix}_{key}": value for key, value in provenance[price].items()})
+        reconstructed = GridMepSchedule(**inputs)
+        self.assertEqual(reconstructed, schedule)
+        replay = evaluate_energized_shell(self.env, reconstructed, reference_date=REF_DATE)
+        self.assertEqual(replay.input_digest, result.input_digest)
+
+    def test_exported_snapshot_mutations_do_not_change_the_assessment(self) -> None:
+        result = evaluate_energized_shell(self.env, self.schedule, BtmBridgeSpec(), REF_DATE)
+        original_json = result.to_json()
+        report = result.to_dict()
+        report["pricing"]["provenance"]["capex_usd_per_accelerator"]["source"] = "edited"
+        report["schedule"]["btm"]["enabled"] = False
+        report["assumptions_snapshot"]["fabric_envelope"]["failure_domains"].clear()
+        report["assumptions_snapshot"]["capacity_proxy"]["base_fraction"] = 0
+        self.assertEqual(result.to_json(), original_json)
+        self.assertEqual(result.to_dict(), json.loads(original_json))
 
     def test_disabled_bridge_has_no_active_assumptions_in_a_historical_run(self) -> None:
         ref = datetime.date(2025, 12, 1)
@@ -770,7 +896,9 @@ class TestReadinessBoundaries(unittest.TestCase):
                 for key, value in vars(record).items() if isinstance(value, DatedMetric)
             })
 
-        schedule = replace(self.schedule, as_of=ref.isoformat())
+        schedule = replace(
+            self.schedule, as_of=ref.isoformat(), financing_as_of=ref.isoformat(), capex_as_of=ref.isoformat()
+        )
         env, req = historical(self.env), historical(default_workload_requirements())
         result = evaluate_energized_shell(env, schedule, BtmBridgeSpec(enabled=False), ref, req)
         self.assertEqual(result.schedule["btm"], {"enabled": False})
@@ -785,6 +913,7 @@ class TestReadinessBoundaries(unittest.TestCase):
             return evaluate_energized_shell(env, schedule, reference_date=REF_DATE)
 
         result = assess(1)
+        self.assertAlmostEqual(assess(0).it_load_mw * 2, result.it_load_mw)
         self.assertEqual(result.input_digest, assess(1.0).input_digest)
         self.assertNotEqual(result.input_digest, assess(0.14).input_digest)
         self.assertNotEqual(result.input_digest, assess(1, replace(self.schedule, lpt_transformer_weeks=71)).input_digest)
@@ -792,7 +921,7 @@ class TestReadinessBoundaries(unittest.TestCase):
         inputs = {k: report[k] for k in ("reference_date", "assumptions_snapshot", "schedule", "pricing")}
         encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         self.assertEqual(result.input_digest, hashlib.sha256(encoded).hexdigest())
-        for invalid in (14, math.nextafter(1, math.inf)):
+        for invalid in (math.nextafter(0, -math.inf), 14, math.nextafter(1, math.inf)):
             with self.assertRaisesRegex(ValueError, "network_storage_overhead_fraction"):
                 assess(invalid)
 
