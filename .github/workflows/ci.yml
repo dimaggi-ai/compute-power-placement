@@ -18,6 +18,10 @@ jobs:
         run: python3 -m fleet.test_causal
       - name: Validation registry (models vs the public record)
         run: python3 test_validation.py && python3 validation.py
+      - name: Energized-shell readiness and BTM microgrid invariants
+        run: |
+          python3 -m unittest discover -s readiness -p 'test_*.py' -v
+          python3 -m readiness.cli demo > /dev/null
       - name: Figures regenerate
         run: |
           cd calc && python3 run.py
